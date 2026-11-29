@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "karta"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "image",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "karta-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "karta-kovi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "image",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "karta-platforms"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "test-harness"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "btls",
