@@ -20,8 +20,8 @@ async-trait = "0.1"
 futures = "0.3"
 
 # HTTP client (wreq: fork of reqwest with BoringSSL TLS fingerprint impersonation)
-wreq = { version = "=0.16.1", default-features = false, features = ["tokio-rt", "webpki-roots"] }
-wreq-util = "=0.2.0"
+wreq = { version = "=0.16.5", default-features = false, features = ["tokio-rt", "webpki-roots"] }
+wreq-util = "=0.2.1"
 # BoringSSL bindings wreq already links. Must stay on the version wreq uses:
 # a second BoringSSL build fails on the `links` conflict.
 btls = "0.5.6"
@@ -49,7 +49,7 @@ scraper = "0.29"
 encoding_rs = "0.8"
 
 # Utilities
-chrono = "0.4"
+jiff = { version = "1", default-features = false, features = ["std"] }
 thiserror = "2"
 md5 = "0.8"
 sha2 = "0.11"
@@ -57,11 +57,11 @@ tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.13"
 base64 = "0.23"
-qrcode = "0.14"
+qrcode = { version = "0.15", default-features = false, features = ["image"] }
 smallvec = "1"
 uuid = { version = "1", features = ["v4"] }
 rand = "0.10"
-url = "2.5.8"
+url = "2.5.9"
 
 # Kovi bot framework
 kovi = "0.13"

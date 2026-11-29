@@ -220,7 +220,7 @@ fn calculate_header_section(
     let mut text_height = fonts.name.line_height;
     let time = result.timestamp.map(|ts| {
         crate::data::result::display_datetime(ts)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+            .map(|dt| dt.strftime("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default()
     });
 

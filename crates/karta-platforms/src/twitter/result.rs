@@ -417,24 +417,24 @@ pub(super) fn unescape_twitter_text(input: &str) -> Cow<'_, str> {
 /// - Legacy v1.1 format (`"Mon Mar 24 14:00:00 +0000 2025"`, used by fx/vxtwitter)
 pub(super) fn parse_twitter_timestamp(s: &str) -> Option<i64> {
     let s = s.trim();
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(dt.timestamp());
+    if let Ok(ts) = s.parse::<jiff::Timestamp>() {
+        return Some(ts.as_second());
     }
 
-    chrono::DateTime::parse_from_str(s, "%a %b %d %H:%M:%S %z %Y")
-        .ok()
-        .map(|dt| dt.timestamp())
-        .or_else(|| {
-            let parts: Vec<&str> = s.splitn(6, ' ').collect();
-            if parts.len() == 6 {
-                let naive_str = format!("{} {} {} {}", parts[1], parts[2], parts[3], parts[5]);
-                chrono::NaiveDateTime::parse_from_str(&naive_str, "%b %d %H:%M:%S %Y")
-                    .ok()
-                    .map(|dt| dt.and_utc().timestamp())
-            } else {
-                None
-            }
-        })
+    if let Ok(ts) = jiff::Timestamp::strptime("%a %b %d %H:%M:%S %z %Y", s) {
+        return Some(ts.as_second());
+    }
+
+    let parts: Vec<&str> = s.splitn(6, ' ').collect();
+    if parts.len() == 6 {
+        let naive_str = format!("{} {} {} {}", parts[1], parts[2], parts[3], parts[5]);
+        jiff::civil::DateTime::strptime("%b %d %H:%M:%S %Y", &naive_str)
+            .ok()
+            .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
+            .map(jiff::Timestamp::as_second)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

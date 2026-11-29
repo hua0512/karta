@@ -73,12 +73,11 @@ fn extract_timestamp(document: &Html) -> Option<i64> {
     let time_str = el.text().collect::<String>();
     let time_str = time_str.trim();
     // "YYYY-MM-DD HH:MM" in Beijing time (UTC+8), which NGA always displays.
-    let beijing = chrono::FixedOffset::east_opt(8 * 3600)?;
-    chrono::NaiveDateTime::parse_from_str(time_str, "%Y-%m-%d %H:%M")
-        .ok()?
-        .and_local_timezone(beijing)
-        .single()
-        .map(|dt| dt.timestamp())
+    let dt = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", time_str).ok()?;
+    jiff::tz::Offset::constant(8)
+        .to_timestamp(dt)
+        .ok()
+        .map(jiff::Timestamp::as_second)
 }
 
 fn extract_contents(document: &Html) -> (Option<String>, Vec<Content>) {

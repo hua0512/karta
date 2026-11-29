@@ -8,12 +8,13 @@ use super::{Content, VideoContent};
 
 /// UTC offset cards display times in: Beijing time (UTC+8), the local time
 /// of the bot's audience. China observes no DST, so a fixed offset is exact.
-const DISPLAY_UTC_OFFSET_SECS: i32 = 8 * 60 * 60;
+const DISPLAY_OFFSET: jiff::tz::Offset = jiff::tz::Offset::constant(8);
 
 /// Convert a Unix timestamp to the card display time zone (UTC+8).
-pub(crate) fn display_datetime(ts: i64) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    let offset = chrono::FixedOffset::east_opt(DISPLAY_UTC_OFFSET_SECS)?;
-    chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.with_timezone(&offset))
+pub(crate) fn display_datetime(ts: i64) -> Option<jiff::civil::DateTime> {
+    jiff::Timestamp::from_second(ts)
+        .ok()
+        .map(|t| DISPLAY_OFFSET.to_datetime(t))
 }
 
 /// Author information
@@ -161,7 +162,7 @@ impl ParseResult {
     pub fn formatted_time(&self) -> Option<String> {
         self.timestamp.map(|ts| {
             display_datetime(ts)
-                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                .map(|dt| dt.strftime("%Y-%m-%d %H:%M:%S").to_string())
                 .unwrap_or_else(|| ts.to_string())
         })
     }

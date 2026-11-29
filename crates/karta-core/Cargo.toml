@@ -35,10 +35,10 @@ regex.workspace = true
 # Image processing
 image.workspace = true
 imageproc.workspace = true
-fast_image_resize = { version = "6.1", features = ["image"] }
+fast_image_resize = { version = "6.2", features = ["image"] }
 # Bundled decoder; default SSE2/NEON paths keep release binaries portable.
 # Do not enable the crate's AVX2 feature: it sets global C compiler flags.
-libwebp-sys = "0.14.4"
+libwebp-sys = "0.14.5"
 swash.workspace = true
 
 # Emoji support (optional)
@@ -48,7 +48,7 @@ emojis = { workspace = true, optional = true }
 smallvec.workspace = true
 
 # Utilities
-chrono.workspace = true
+jiff.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 tracing.workspace = true
