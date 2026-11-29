@@ -1,6 +1,17 @@
 {
-  "text": "This is a test tweet with media 🎉 https://t.co/abc123",
-  "created_at": "Thu Jan 01 12:00:00 +0000 2024",
+  "__typename": "Tweet",
+  "id_str": "1234567890",
+  "text": "This is a test tweet &amp; media 🎉 https://t.co/abc123",
+  "created_at": "2024-01-01T12:00:00.000Z",
+  "favorite_count": 42,
+  "conversation_count": 7,
+  "entities": {
+    "media": [
+      {
+        "url": "https://t.co/abc123"
+      }
+    ]
+  },
   "user": {
     "name": "Test Twitter User",
     "screen_name": "testuser",
@@ -9,12 +20,22 @@
   "mediaDetails": [
     {
       "type": "photo",
-      "media_url_https": "https://pbs.twimg.com/media/test_photo1.jpg"
+      "media_url_https": "https://pbs.twimg.com/media/test_photo1.png",
+      "ext_alt_text": "Diagram &lt;v1&gt;",
+      "original_info": {
+        "width": 1200,
+        "height": 800
+      }
     },
     {
       "type": "video",
       "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/test_thumb.jpg",
+      "original_info": {
+        "width": 1080,
+        "height": 1920
+      },
       "video_info": {
+        "duration_millis": 12600,
         "variants": [
           {
             "content_type": "application/x-mpegURL",

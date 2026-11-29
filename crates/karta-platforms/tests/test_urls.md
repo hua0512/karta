@@ -144,6 +144,11 @@ Multi-part URLs (`ac{id}_{part}`) capture only the acid.
 | `https://x.com/matcha__ore_p/status/2025067664830497203?s=46` | twitter | `2025067664830497203` | |
 | `https://r.com/fortnitegame/status/1870484479980052921?s=46` | twitter | `1870484479980052921` | |
 | `https://twitter.com/user/status/9876543210` | twitter | `9876543210` | |
+| `https://mobile.x.com/i/web/status/1870484479980052921` | twitter | `1870484479980052921` | |
+| `https://www.twitter.com/user/statuses/9876543210` | twitter | `9876543210` | |
+| `https://fxtwitter.com/Fortnite/status/1904171341735178552` | twitter | `1904171341735178552` | |
+| `https://fixupx.com/Fortnite/status/1904171341735178552` | twitter | `1904171341735178552` | |
+| `https://X.COM/Fortnite/status/1904171341735178552` | twitter | `1904171341735178552` | |
 
 ## Douyin
 
@@ -348,6 +353,8 @@ casing. Host and path match case-insensitively, as upstream does.
 | `打开抖音 搜索 abcdefghij12` |
 | `打开抖音看看 ABCDEFGHIJKL 这个号` |
 | `https://x.com/user` |
+| `https://foobar.com/user/status/1234567890` |
+| `https://dropbox.com/user/status/1234567890` |
 | `https://example.com/@user/video/123` |
 | `https://www.tiktok.com/@user` |
 | `hello tiktok` |

@@ -1,0 +1,88 @@
+{
+  "code": 200,
+  "status": {
+    "type": "status",
+    "id": "1904171341735178552",
+    "url": "https://x.com/Fortnite/status/1904171341735178552",
+    "text": "OG Season 3 launches tomorrow &amp; more!",
+    "author": {
+      "id": "425871040",
+      "name": "Fortnite",
+      "screen_name": "Fortnite",
+      "url": "https://x.com/Fortnite",
+      "avatar_url": "https://pbs.twimg.com/profile_images/2124553117316591616/Fy42EbVP_200x200.jpg"
+    },
+    "replies": 757,
+    "reposts": 1228,
+    "likes": 14131,
+    "bookmarks": 862,
+    "views": 3269403,
+    "created_at": "Mon Mar 24 14:00:00 +0000 2025",
+    "created_timestamp": 1742824800,
+    "media": {
+      "all": [
+        {
+          "type": "photo",
+          "url": "https://pbs.twimg.com/media/GfVLtIKWEAAC7vS.png?name=orig",
+          "width": 1920,
+          "height": 1080,
+          "altText": "Key art"
+        },
+        {
+          "type": "video",
+          "url": "https://video.twimg.com/amplify_video/1903993607792607232/vid/avc1/1280x720/hi.mp4",
+          "thumbnail_url": "https://pbs.twimg.com/media/GmxZe5AWwAEuoiK.jpg",
+          "duration": 7.4,
+          "width": 1280,
+          "height": 720,
+          "formats": [
+            {
+              "url": "https://video.twimg.com/amplify_video/1903993607792607232/pl/stream.m3u8",
+              "container": "m3u8"
+            },
+            {
+              "url": "https://video.twimg.com/amplify_video/1903993607792607232/vid/avc1/640x360/mid.mp4",
+              "bitrate": 832000,
+              "container": "mp4"
+            },
+            {
+              "url": "https://video.twimg.com/amplify_video/1903993607792607232/vid/avc1/1280x720/hi.mp4",
+              "bitrate": 2176000,
+              "container": "mp4"
+            }
+          ]
+        }
+      ]
+    },
+    "poll": {
+      "choices": [
+        { "label": "Drop Tilted", "count": 625, "percentage": 62.5 },
+        { "label": "Drop Lucky", "count": 375, "percentage": 37.5 }
+      ],
+      "total_votes": 1000
+    },
+    "quote": {
+      "id": "1904100000000000000",
+      "url": "https://x.com/EpicGames/status/1904100000000000000",
+      "text": "Get ready!",
+      "author": {
+        "name": "Epic Games",
+        "screen_name": "EpicGames",
+        "avatar_url": "https://pbs.twimg.com/profile_images/1/epic_normal.jpg"
+      },
+      "created_timestamp": 1742820000,
+      "media": {
+        "all": [
+          {
+            "type": "gif",
+            "url": "https://video.twimg.com/tweet_video/HBpl9gCbgAMvjgS.mp4",
+            "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/HBpl9gCbgAMvjgS.jpg",
+            "duration": 0,
+            "width": 512,
+            "height": 512
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "tweetID": "1870484479980052921",
+  "tweetURL": "https://twitter.com/Fortnite/status/1870484479980052921",
+  "text": "To-knight &lt;3",
+  "user_name": "Fortnite",
+  "user_screen_name": "Fortnite",
+  "user_profile_image_url": "https://pbs.twimg.com/profile_images/1/avatar_normal.jpg",
+  "date_epoch": 1734793226,
+  "likes": 26313,
+  "retweets": 921,
+  "replies": 488,
+  "media_extended": [
+    {
+      "type": "image",
+      "url": "https://pbs.twimg.com/media/GfVLtIKWEAAC7vS.jpg",
+      "altText": "Knight skin",
+      "size": { "width": 1920, "height": 1080 }
+    },
+    {
+      "type": "video",
+      "url": "https://video.twimg.com/tweet_video/loop.mp4",
+      "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/loop.jpg",
+      "duration_millis": 0
+    }
+  ],
+  "qrt": {
+    "tweetID": "1870000000000000000",
+    "text": "Quoted with null media",
+    "user_name": "Quoted User",
+    "user_screen_name": "quoted_user",
+    "user_profile_image_url": null,
+    "date_epoch": 1734700000,
+    "media_extended": null
+  },
+  "qrtURL": null,
+  "article": null
+}

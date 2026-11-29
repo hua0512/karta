@@ -1,23 +1,259 @@
-pub(super) fn parse_twitter_timestamp(s: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_str(s, "%a %b %d %H:%M:%S %z %Y")
-        .ok()
-        .map(|dt| dt.timestamp())
-        .or_else(|| {
-            let parts: Vec<&str> = s.splitn(6, ' ').collect();
-            if parts.len() == 6 {
-                let naive_str = format!("{} {} {} {}", parts[1], parts[2], parts[3], parts[5]);
-                chrono::NaiveDateTime::parse_from_str(&naive_str, "%b %d %H:%M:%S %Y")
-                    .ok()
-                    .map(|dt| dt.and_utc().timestamp())
-            } else {
-                None
-            }
-        })
+use karta_core::error::{ParserError, Result};
+
+use super::result::{
+    MAX_QUOTE_DEPTH, Tweet, TweetAuthor, TweetMedia, TweetStats, dedup_urls,
+    duration_millis_to_secs, parse_twitter_timestamp, status_url,
+};
+
+/// Parse a tweet JSON payload from Twitter's `cdn.syndication.twimg.com/tweet-result` endpoint.
+pub(super) fn parse_tweet(data: &serde_json::Value) -> Result<Tweet> {
+    parse_tweet_inner(data, 0)
 }
 
-pub(super) fn twitter_original_image_url(url: &str) -> String {
-    let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}format=jpg&name=orig")
+fn parse_tweet_inner(data: &serde_json::Value, depth: u8) -> Result<Tweet> {
+    match data.get("__typename").and_then(|v| v.as_str()) {
+        Some("TweetTombstone") => {
+            return Err(ParserError::ContentNotFound(
+                "Tweet was deleted or is unavailable".to_string(),
+            ));
+        }
+        Some("TweetUnavailable") => {
+            return Err(ParserError::ContentNotFound(
+                "Tweet is unavailable".to_string(),
+            ));
+        }
+        _ => {}
+    }
+
+    let user = data.get("user").and_then(|v| v.as_object());
+    let has_user = user.is_some_and(|u| {
+        u.get("name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+            || u.get("screen_name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+    });
+    let has_content = data
+        .get("text")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        || data
+            .get("mediaDetails")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+        || data.get("quoted_tweet").is_some_and(|v| v.is_object());
+
+    if !has_user && !has_content {
+        return Err(ParserError::Parse(
+            "Syndication API returned an empty or invalid tweet payload".to_string(),
+        ));
+    }
+
+    let author_name = user
+        .and_then(|u| u.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let screen_name = user
+        .and_then(|u| u.get("screen_name"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let avatar_url = user
+        .and_then(|u| u.get("profile_image_url_https"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+
+    let id_str = data.get("id_str").and_then(|v| v.as_str());
+    let url = status_url(screen_name.as_deref(), id_str);
+
+    let quoted_id = data
+        .pointer("/quoted_tweet/id_str")
+        .and_then(|v| v.as_str());
+    let text = clean_syndication_text(data, quoted_id);
+
+    let timestamp = data
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(parse_twitter_timestamp);
+
+    let stats = TweetStats {
+        views: None,
+        likes: data.get("favorite_count").and_then(|v| v.as_u64()),
+        retweets: data.get("retweet_count").and_then(|v| v.as_u64()),
+        replies: data
+            .get("conversation_count")
+            .or_else(|| data.get("reply_count"))
+            .and_then(|v| v.as_u64()),
+        bookmarks: None,
+    };
+
+    let media = extract_syndication_media(data);
+
+    let quote = if depth < MAX_QUOTE_DEPTH {
+        data.get("quoted_tweet")
+            .filter(|v| v.is_object())
+            .and_then(|quoted| parse_tweet_inner(quoted, depth + 1).ok())
+            .map(Box::new)
+    } else {
+        None
+    };
+
+    Ok(Tweet {
+        url,
+        title: None,
+        text,
+        author: TweetAuthor {
+            name: author_name,
+            screen_name,
+            avatar_url,
+            profile_url: None,
+        },
+        timestamp,
+        stats,
+        media,
+        poll: None,
+        quote,
+    })
+}
+
+fn clean_syndication_text(data: &serde_json::Value, quoted_id: Option<&str>) -> String {
+    let raw = data
+        .pointer("/note_tweet/text")
+        .or_else(|| data.pointer("/note_tweet/note_tweet_results/result/text"))
+        .or_else(|| data.get("text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let mut text = raw.to_string();
+
+    if let Some(media_entities) = data.pointer("/entities/media").and_then(|v| v.as_array()) {
+        for entity in media_entities {
+            if let Some(short_url) = entity.get("url").and_then(|v| v.as_str())
+                && !short_url.is_empty()
+            {
+                text = text.replace(short_url, "");
+            }
+        }
+    }
+
+    if let Some(url_entities) = data.pointer("/entities/urls").and_then(|v| v.as_array()) {
+        for entity in url_entities {
+            let Some(short_url) = entity.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(expanded) = entity.get("expanded_url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if short_url.is_empty() {
+                continue;
+            }
+            if quoted_id.is_some_and(|qid| expanded.contains(&format!("/status/{qid}"))) {
+                text = text.replace(short_url, "");
+            } else if !expanded.is_empty() {
+                text = text.replace(short_url, expanded);
+            }
+        }
+    }
+
+    text.trim().to_string()
+}
+
+fn extract_syndication_media(data: &serde_json::Value) -> Vec<TweetMedia> {
+    let Some(media_array) = data.get("mediaDetails").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(media_array.len());
+    for media in media_array {
+        let media_type = media.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let thumb = media
+            .get("media_url_https")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let width = media
+            .pointer("/original_info/width")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+        let height = media
+            .pointer("/original_info/height")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+
+        match media_type {
+            "photo" => {
+                if let Some(url) = thumb {
+                    let alt = media
+                        .get("ext_alt_text")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    out.push(TweetMedia::Photo {
+                        url,
+                        width,
+                        height,
+                        alt,
+                    });
+                }
+            }
+            "video" => {
+                let candidates = mp4_variants_by_bitrate(media);
+                let mut iter = candidates.into_iter();
+                if let Some(primary) = iter.next() {
+                    let duration_secs = media
+                        .pointer("/video_info/duration_millis")
+                        .and_then(|v| v.as_u64())
+                        .and_then(duration_millis_to_secs);
+                    out.push(TweetMedia::Video {
+                        url: primary,
+                        backup_urls: iter.collect(),
+                        thumbnail_url: thumb,
+                        duration_secs,
+                        width,
+                        height,
+                    });
+                } else if let Some(url) = thumb {
+                    out.push(TweetMedia::Photo {
+                        url,
+                        width,
+                        height,
+                        alt: None,
+                    });
+                }
+            }
+            "animated_gif" => {
+                if let Some(gif_url) = mp4_variants_by_bitrate(media).into_iter().next() {
+                    out.push(TweetMedia::Gif {
+                        url: gif_url,
+                        thumbnail_url: thumb,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn mp4_variants_by_bitrate(media: &serde_json::Value) -> Vec<String> {
+    let Some(variants) = media
+        .pointer("/video_info/variants")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut ranked: Vec<(i64, String)> = variants
+        .iter()
+        .filter(|variant| variant.get("content_type").and_then(|v| v.as_str()) == Some("video/mp4"))
+        .filter_map(|variant| {
+            let url = variant.get("url").and_then(|v| v.as_str())?;
+            let bitrate = variant.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
+            Some((bitrate, url.to_string()))
+        })
+        .collect();
+
+    ranked.sort_by_key(|(bitrate, _)| std::cmp::Reverse(*bitrate));
+    dedup_urls(None, ranked.into_iter().map(|(_, url)| url))
 }
 
 /// Generate an authentication token for Twitter's syndication API.
@@ -113,28 +349,6 @@ fn f64_to_radix_string(value: f64, radix: u32) -> String {
     out
 }
 
-pub(super) fn best_video_variant(media: &serde_json::Value) -> Option<String> {
-    media
-        .pointer("/video_info/variants")
-        .and_then(|value| value.as_array())
-        .and_then(|variants| {
-            variants
-                .iter()
-                .filter(|variant| {
-                    variant.get("content_type").and_then(|value| value.as_str())
-                        == Some("video/mp4")
-                })
-                .max_by_key(|variant| {
-                    variant
-                        .get("bitrate")
-                        .and_then(|value| value.as_i64())
-                        .unwrap_or(0)
-                })
-                .and_then(|variant| variant.get("url").and_then(|value| value.as_str()))
-                .map(ToOwned::to_owned)
-        })
-}
-
 /// The next representable double above a finite, non-negative `value`.
 fn next_double(value: f64) -> f64 {
     f64::from_bits(value.to_bits() + 1)
@@ -155,6 +369,7 @@ fn double_exponent(value: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Known tweet ID to syndication token test vectors.
     const WIDGET_TOKENS: [(u64, &str); 16] = [
@@ -181,5 +396,36 @@ mod tests {
         for (id, token) in WIDGET_TOKENS {
             assert_eq!(syndication_token(id), token, "tweet {id}");
         }
+    }
+
+    #[test]
+    fn empty_payload_is_rejected_instead_of_returning_placeholder_tweet() {
+        assert!(matches!(
+            parse_tweet(&json!({})),
+            Err(ParserError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_tweet(&json!({"__typename": "TweetTombstone"})),
+            Err(ParserError::ContentNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn syndication_cleans_media_tco_and_expands_urls() {
+        let payload = json!({
+            "__typename": "Tweet",
+            "id_str": "42",
+            "text": "Read https://t.co/link1 here https://t.co/media1",
+            "created_at": "2025-03-24T14:00:00.000Z",
+            "user": { "name": "Alice", "screen_name": "alice" },
+            "entities": {
+                "media": [{ "url": "https://t.co/media1" }],
+                "urls": [{ "url": "https://t.co/link1", "expanded_url": "https://example.com/post" }]
+            }
+        });
+        let tweet = parse_tweet(&payload).expect("valid syndication tweet");
+        assert_eq!(tweet.text, "Read https://example.com/post here");
+        assert_eq!(tweet.timestamp, Some(1_742_824_800));
+        assert_eq!(tweet.url.as_deref(), Some("https://x.com/alice/status/42"));
     }
 }

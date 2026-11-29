@@ -372,7 +372,14 @@ pub struct DynamicContent {
     pub gif_max_duration: Option<u64>,
     /// Original video URL (for GIF conversion)
     pub video_url: Option<String>,
-    /// Cover image URL
+    /// Local path of the converted GIF file (after hydration)
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_path_opt"
+    )]
+    pub gif_path: Option<PathBuf>,
+    /// Cover image URL (or local path after hydration)
     pub cover_url: Option<String>,
 }
 
@@ -386,6 +393,7 @@ impl DynamicContent {
             convert_to_gif: false,
             gif_max_duration: None,
             video_url: None,
+            gif_path: None,
             cover_url: None,
         }
     }

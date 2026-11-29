@@ -136,6 +136,10 @@ impl<'a> SegmentCollector<'a> {
                 }
             }
             Content::Dynamic(dynamic) => {
+                if let Some(path) = &dynamic.gif_path {
+                    self.push_immediate(MessageSegment::image_file(path.clone()));
+                    return;
+                }
                 if !self.options.download_media {
                     if let Some(url) = &dynamic.video_url {
                         self.push_immediate(MessageSegment::video_url(url));

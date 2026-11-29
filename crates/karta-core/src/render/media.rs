@@ -1,6 +1,6 @@
 use futures::{StreamExt, stream};
 
-use crate::data::{Content, ImageContent, ParseResult};
+use crate::data::{Content, ImageContent, ParseResult, VideoContent};
 use crate::download::SharedDownloader;
 use crate::error::RenderResult;
 use crate::http;
@@ -24,10 +24,37 @@ enum Patch {
         img_idx: usize,
         path: std::path::PathBuf,
     },
-    DynamicGifCover {
+    DynamicGif {
+        idx: usize,
+        path: std::path::PathBuf,
+    },
+    DynamicCover {
         idx: usize,
         path: String,
     },
+}
+
+fn is_remote_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+async fn download_dynamic_cover(
+    downloader: &SharedDownloader,
+    platform: crate::constants::Platform,
+    idx: usize,
+    cover_url: String,
+) -> Option<Patch> {
+    let headers = http::download_headers_for_platform(platform);
+    match downloader.download_cover(&cover_url, Some(headers)).await {
+        Ok(path) => Some(Patch::DynamicCover {
+            idx,
+            path: path.to_string_lossy().to_string(),
+        }),
+        Err(err) => {
+            tracing::warn!(url = %cover_url, "Failed to download dynamic cover: {err}");
+            None
+        }
+    }
 }
 
 /// Apply option-driven mutations that hold for every render, whether or not
@@ -149,34 +176,43 @@ pub(crate) async fn hydrate_media(
                 }
             }
             Content::Dynamic(dynamic) => {
+                let fallback_cover = dynamic
+                    .cover_url
+                    .as_ref()
+                    .filter(|url| is_remote_url(url))
+                    .cloned();
+
                 if dynamic.should_convert_to_gif()
+                    && dynamic.gif_path.is_none()
                     && let Some(video_url) = dynamic.video_url.clone()
                 {
                     let max_duration = dynamic.gif_max_duration;
                     let downloader = downloader.clone();
                     futures.push(Box::pin(async move {
                         let headers = http::download_headers_for_platform(platform);
-                        let path = match downloader
+                        match downloader
                             .download_as_gif(&video_url, Some(headers), max_duration, None, None)
                             .await
                         {
-                            Ok(path) => path,
+                            Ok(path) => Some(Patch::DynamicGif { idx, path }),
                             Err(e) => {
                                 tracing::warn!(
                                     url = %video_url,
                                     "Failed to convert dynamic cover to GIF: {e}"
                                 );
-                                return None;
+                                download_dynamic_cover(&downloader, platform, idx, fallback_cover?)
+                                    .await
                             }
-                        };
-                        Some(Patch::DynamicGifCover {
-                            idx,
-                            path: path.to_string_lossy().to_string(),
-                        })
+                        }
+                    }));
+                } else if let Some(cover_url) = fallback_cover {
+                    let downloader = downloader.clone();
+                    futures.push(Box::pin(async move {
+                        download_dynamic_cover(&downloader, platform, idx, cover_url).await
                     }));
                 }
             }
-            _ => {}
+            Content::Text(_) | Content::Audio(_) => {}
         }
     }
 
@@ -212,7 +248,13 @@ pub(crate) async fn hydrate_media(
                     image.url = None;
                 }
             }
-            Patch::DynamicGifCover { idx, path } => {
+            Patch::DynamicGif { idx, path } => {
+                if let Some(Content::Dynamic(dynamic)) = result.contents.get_mut(idx) {
+                    dynamic.cover_url = Some(path.to_string_lossy().to_string());
+                    dynamic.gif_path = Some(path);
+                }
+            }
+            Patch::DynamicCover { idx, path } => {
                 if let Some(Content::Dynamic(dynamic)) = result.contents.get_mut(idx) {
                     dynamic.cover_url = Some(path);
                 }
@@ -294,7 +336,22 @@ pub(crate) async fn append_media_messages(
                     }));
                 }
             }
-            _ => {}
+            Content::Dynamic(dynamic) => {
+                if let Some(path) = &dynamic.gif_path {
+                    immediate.push((order, MessageSegment::image_file(path.clone())));
+                } else if let Some(url) = &dynamic.video_url {
+                    let video = VideoContent::new().with_url(url);
+                    let downloader = downloader.clone();
+                    downloads.push(Box::pin(async move {
+                        (
+                            order,
+                            resolve_video_segment(video, downloader, platform, CoverFallback::Skip)
+                                .await,
+                        )
+                    }));
+                }
+            }
+            Content::Graphics(_) => {}
         }
     }
 
@@ -357,5 +414,47 @@ pub(crate) async fn append_media_messages(
 
     for segment in deferred {
         messages.push(RenderOutput::Message(MessageOutput::from_segment(segment)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use crate::config::Config;
+    use crate::constants::Platform;
+    use crate::data::DynamicContent;
+    use crate::download::StreamDownloader;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn append_media_messages_emits_hydrated_dynamic_gif() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = Config::default();
+        let downloader = Arc::new(StreamDownloader::new(&config, dir.path()).expect("downloader"));
+        let gif_path = PathBuf::from("twitter_sample.gif");
+
+        let mut dynamic = DynamicContent::new("twitter_gif_0", "GIF")
+            .with_gif_conversion("https://example.com/a.mp4", 30);
+        dynamic.gif_path = Some(gif_path.clone());
+
+        let result = ParseResult::new(Platform::Twitter).with_content(Content::Dynamic(dynamic));
+        let options = RenderOptions {
+            forward_contents: false,
+            ..RenderOptions::default()
+        };
+
+        let mut messages = Vec::new();
+        append_media_messages(&mut messages, &result, &downloader, &options).await;
+
+        assert_eq!(messages.len(), 1);
+        let RenderOutput::Message(msg) = &messages[0] else {
+            panic!("expected standalone message, got {:?}", messages[0]);
+        };
+        assert_eq!(msg.segments.len(), 1);
+        assert_eq!(msg.segments[0].segment_type, SegmentType::Image);
+        assert_eq!(msg.segments[0].file_path.as_ref(), Some(&gif_path));
     }
 }
