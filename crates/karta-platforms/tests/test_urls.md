@@ -82,6 +82,11 @@ plain ones. Short links win over a BV id in their path.
 | `https://bili2233.cn/rnrwIyU` | bili2233 | `rnrwIyU` | |
 | `bili2233.cn/xyz789` | bili2233 | `xyz789` | |
 | `https://www.bilibili.com/video/BV1VLk9YDEzB` | bv | `BV1VLk9YDEzB` | |
+| `https://www.bilibili.com/zh-Hans/video/BV1ZLx46TExv/?share_source=copy_web` | bv | `BV1ZLx46TExv` | |
+| `https://www.bilibili.com/zh-Hans/dynamic/998440765151510535` | dynamic_page | `998440765151510535` | |
+| `https://www.bilibili.com/zh-Hans/opus/998440765151510535` | opus | `998440765151510535` | |
+| `https://www.bilibili.com/zh-Hans/bangumi/play/ep199612` | bangumi | `199612` | |
+| `https://www.bilibili.com/zh-Hans/read/cv523868` | article | `523868` | |
 | `https://www.bilibili.com/video/BV1Qb411W76D` | bv | `BV1Qb411W76D` | |
 | `https://bilibili.com/BV1uCzoYEEir` | bv | `BV1uCzoYEEir` | |
 | `BV1uCzoYEEir` | bv | `BV1uCzoYEEir` | |

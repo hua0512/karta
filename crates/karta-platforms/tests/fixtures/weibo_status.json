@@ -13,7 +13,8 @@
         "stream_url": "https://f.video.weibocdn.com/sd.mp4",
         "stream_url_hd": "https://f.video.weibocdn.com/hd.mp4",
         "mp4_hd_url": "https://f.video.weibocdn.com/mp4_hd.mp4",
-        "mp4_sd_url": "https://f.video.weibocdn.com/mp4_sd.mp4"
+        "mp4_sd_url": "https://f.video.weibocdn.com/mp4_sd.mp4",
+        "duration": 42.4
       },
       "page_pic": "https://wx1.sinaimg.cn/orj480/cover.jpg"
     },

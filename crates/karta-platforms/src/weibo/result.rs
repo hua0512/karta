@@ -115,9 +115,11 @@ fn collect_status_contents(data: &WeiboData) -> Vec<Content> {
 
         if let Some(url) = video_url {
             let cover = page_info.page_pic.as_deref().unwrap_or("");
-            contents.push(Content::Video(
-                VideoContent::new().with_url(url).with_cover(cover),
-            ));
+            let mut video = VideoContent::new().with_url(url).with_cover(cover);
+            if let Some(duration) = media.duration {
+                video = video.with_duration(duration);
+            }
+            contents.push(Content::Video(video));
         }
     }
 
@@ -155,6 +157,9 @@ fn build_fid_video(play_info: &FidPlayInfo) -> Option<VideoContent> {
     let mut video = VideoContent::new().with_url(url);
     if let Some(cover) = play_info.cover_image.as_deref().map(normalize_weibo_url) {
         video = video.with_cover(cover);
+    }
+    if let Some(duration) = play_info.duration_time.or(play_info.duration) {
+        video = video.with_duration(duration);
     }
     Some(video)
 }

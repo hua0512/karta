@@ -12,8 +12,9 @@ use super::BilibiliParser;
 use super::api::{ApiResponse, ArticleStats};
 use super::format::format_article_stats;
 
-static OPUS_URL_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"bilibili\.com/opus/(\d+)").expect("valid opus url regex"));
+static OPUS_URL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"bilibili\.com(?:/zh-Hans)?/opus/(\d+)").expect("valid opus url regex")
+});
 
 impl BilibiliParser {
     /// Resolve the opus id a 专栏 URL redirects to, if any.
@@ -43,8 +44,9 @@ impl BilibiliParser {
         // Preferred: the opus body, which keeps the article's text and images
         // interleaved as written. The article API returns them as a summary
         // plus a flat image list, losing the layout.
-        if let Some(opus_id) = self.resolve_article_opus_id(&article_url).await {
-            match self.fetch_opus(&opus_id).await {
+        let resolved_opus_id = self.resolve_article_opus_id(&article_url).await;
+        if let Some(opus_id) = resolved_opus_id.as_deref() {
+            match self.fetch_opus(opus_id).await {
                 // Show the link the user actually shared, not the redirect
                 // target.
                 Ok(result) => return Ok(result.with_url(&article_url)),
@@ -69,6 +71,19 @@ impl BilibiliParser {
             && resp.code == 0
             && let Some(data) = resp.data
         {
+            if let Some(dyn_id) = article_dyn_id(&data)
+                && resolved_opus_id.as_deref() != Some(dyn_id.as_str())
+            {
+                match self.fetch_opus(&dyn_id).await {
+                    Ok(result) => return Ok(result.with_url(&article_url)),
+                    Err(e) => tracing::warn!(
+                        cv_id,
+                        dyn_id,
+                        error = %e,
+                        "Opus detail failed for article dyn_id; using article API payload"
+                    ),
+                }
+            }
             return Ok(build_article_result(&data, cv_id));
         }
 
@@ -103,6 +118,21 @@ fn opus_id_from_url(url: &str) -> Option<&str> {
         .captures(url)
         .and_then(|captures| captures.get(1))
         .map(|id| id.as_str())
+}
+
+/// Extract the dynamic/opus ID from `x/article/view` metadata when available.
+fn article_dyn_id(data: &Value) -> Option<String> {
+    data.get("dyn_id_str")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != "0")
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            data.get("dyn_id")
+                .and_then(|v| v.as_i64())
+                .filter(|&id| id > 0)
+                .map(|id| id.to_string())
+        })
 }
 
 /// Extract article `readInfo` JSON from an HTML page.

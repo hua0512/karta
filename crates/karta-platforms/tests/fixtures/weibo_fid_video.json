@@ -1,6 +1,8 @@
 {
   "data": {
     "Component_Play_Playinfo": {
+      "duration_time": 67,
+      "duration": "01:07",
       "urls": {
         "mp4_sd_url": "https://f.video.weibocdn.com/test_fid_sd.mp4",
         "mp4_hd_url": "https://f.video.weibocdn.com/test_fid_hd.mp4"

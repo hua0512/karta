@@ -89,7 +89,7 @@ fn collect_explore_contents(note: &serde_json::Value) -> Vec<Content> {
 
     if note_type == "video"
         && let Some(stream) = note.pointer("/video/media/stream")
-        && let Some(video_url) = best_stream_url(stream)
+        && let Some((video_url, stream_duration)) = best_stream(stream)
     {
         let mut video = VideoContent::new().with_url(video_url);
         if let Some(cover) = note
@@ -99,6 +99,9 @@ fn collect_explore_contents(note: &serde_json::Value) -> Vec<Content> {
             .and_then(|image| string_field(image, "urlDefault"))
         {
             video = video.with_cover(cover);
+        }
+        if let Some(duration) = stream_duration.or_else(|| video_duration_secs(note.get("video"))) {
+            video = video.with_duration(duration);
         }
         contents.push(Content::Video(video));
     }
@@ -125,12 +128,17 @@ fn collect_discovery_contents(
 
     if note_type == "video"
         && let Some(video) = note_data.get("video")
-        && let Some(video_url) = string_field(video, "url")
-            .or_else(|| video.pointer("/media/stream").and_then(best_stream_url))
+        && let Some((video_url, stream_duration)) = string_field(video, "url")
+            .filter(|url| !url.is_empty())
+            .map(|url| (url, None))
+            .or_else(|| video.pointer("/media/stream").and_then(best_stream))
     {
         let mut video_content = VideoContent::new().with_url(video_url);
         if let Some(cover) = discovery_cover_url(note_data, preload_data) {
             video_content = video_content.with_cover(cover);
+        }
+        if let Some(duration) = stream_duration.or_else(|| video_duration_secs(Some(video))) {
+            video_content = video_content.with_duration(duration);
         }
         contents.push(Content::Video(video_content));
     }
@@ -191,7 +199,7 @@ fn discovery_image_url(image: &serde_json::Value) -> Option<&str> {
         })
 }
 
-fn best_stream_url(stream: &serde_json::Value) -> Option<&str> {
+fn best_stream(stream: &serde_json::Value) -> Option<(&str, Option<u64>)> {
     const PREFERRED_GROUPS: [&str; 6] = ["h265", "h264", "av1", "h266", "EF5", "EF4"];
     let groups = stream.as_object()?;
 
@@ -206,7 +214,49 @@ fn best_stream_url(stream: &serde_json::Value) -> Option<&str> {
         )
         .filter_map(|group| group.as_array())
         .flatten()
-        .find_map(|entry| string_field(entry, "masterUrl").filter(|url| !url.is_empty()))
+        .find_map(|entry| {
+            let url = string_field(entry, "masterUrl").filter(|url| !url.is_empty())?;
+            let duration = entry.get("duration").and_then(duration_millis_to_secs);
+            Some((url, duration))
+        })
+}
+
+fn video_duration_secs(video: Option<&serde_json::Value>) -> Option<u64> {
+    let video = video?;
+    video
+        .pointer("/capa/duration")
+        .and_then(duration_secs_value)
+        .or_else(|| {
+            video
+                .pointer("/media/video/duration")
+                .and_then(duration_secs_value)
+        })
+        .or_else(|| video.get("duration").and_then(duration_secs_value))
+}
+
+fn duration_millis_to_secs(value: &serde_json::Value) -> Option<u64> {
+    let ms = value
+        .as_u64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.round() as u64)
+        })
+        .filter(|&v| v > 0)?;
+    Some((ms / 1000).max(1))
+}
+
+fn duration_secs_value(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.round() as u64)
+        })
+        .filter(|&v| v > 0)
 }
 
 fn discovery_cover_url<'a>(
@@ -318,5 +368,56 @@ mod tests {
                 "https://example.com/slide3-detail.jpg"
             ]
         );
+    }
+
+    #[test]
+    fn explore_and_discovery_videos_extract_duration_in_seconds() {
+        let explore = serde_json::json!({
+            "note": {
+                "noteDetailMap": {
+                    "n1": {
+                        "note": {
+                            "type": "video",
+                            "title": "Explore video",
+                            "user": {"nickname": "Author"},
+                            "video": {
+                                "media": {
+                                    "stream": {
+                                        "h265": [{"masterUrl": "https://example.com/v.mp4", "duration": 23400}]
+                                    }
+                                }
+                            },
+                            "imageList": [{"urlDefault": "https://example.com/cover.jpg"}]
+                        }
+                    }
+                }
+            }
+        });
+        let explore_res = build_from_explore_data(&explore, "n1").unwrap();
+        let Some(Content::Video(video)) = explore_res.contents.first() else {
+            panic!("expected explore video");
+        };
+        assert_eq!(video.duration, Some(23));
+
+        let discovery = serde_json::json!({
+            "noteData": {
+                "data": {
+                    "noteData": {
+                        "type": "video",
+                        "title": "Discovery video",
+                        "user": {"nickName": "Author"},
+                        "video": {
+                            "url": "https://example.com/direct.mp4",
+                            "capa": {"duration": 51}
+                        }
+                    }
+                }
+            }
+        });
+        let discovery_res = build_from_discovery_data(&discovery).unwrap();
+        let Some(Content::Video(video)) = discovery_res.contents.first() else {
+            panic!("expected discovery video");
+        };
+        assert_eq!(video.duration, Some(51));
     }
 }

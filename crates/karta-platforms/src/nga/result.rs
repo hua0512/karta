@@ -91,15 +91,20 @@ fn extract_contents(document: &Html) -> (Option<String>, Vec<Content>) {
     let contents = IMG_RE
         .captures_iter(&raw_text)
         .filter_map(|caps| caps.get(1))
-        .map(|img_url| {
-            let url = img_url.as_str();
-            // Reconstruct full URL
-            let full_url = if url.starts_with('/') {
-                format!("https://img.nga.178.com/attachments{}", url)
+        .filter_map(|img_url| {
+            let url = img_url.as_str().trim();
+            if url.is_empty() {
+                return None;
+            }
+            // Reconstruct full URL for relative attachments (`./mon_...` or `/mon_...`)
+            let full_url = if let Some(path) = url.strip_prefix("./") {
+                format!("https://img.nga.178.com/attachments/{path}")
+            } else if url.starts_with('/') {
+                format!("https://img.nga.178.com/attachments{url}")
             } else {
                 url.to_string()
             };
-            Content::Image(ImageContent::new().with_url(full_url))
+            Some(Content::Image(ImageContent::new().with_url(full_url)))
         })
         .collect();
 

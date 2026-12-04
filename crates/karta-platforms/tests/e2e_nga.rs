@@ -64,6 +64,7 @@ async fn guestjs_interstitial_is_retried_with_its_cookie_and_gbk_page_decoded() 
         images,
         [
             "https://img.nga.178.com/attachments/mon_202605/01/abc123.jpg",
+            "https://img.nga.178.com/attachments/mon_202605/01/rel789.webp",
             "https://img.nga.178.com/attachments/mon_202605/01/def456.jpg",
         ]
     );

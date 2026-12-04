@@ -22,12 +22,15 @@ pub(super) fn registered_patterns() -> Vec<RegisteredPattern> {
         RegisteredPattern::new_static("dynamic", r"t\.bilibili\.com/(\d+)"),
         // `space.bilibili.com/<uid>/dynamic/<id>` has the uid in between, so
         // it cannot collide with this one and keeps its own pattern below.
-        RegisteredPattern::new_static("dynamic_page", r"bilibili\.com/dynamic/(\d+)"),
-        RegisteredPattern::new_static("opus", r"bilibili\.com/opus/(\d+)"),
+        RegisteredPattern::new_static("dynamic_page", r"bilibili\.com(?:/zh-Hans)?/dynamic/(\d+)"),
+        RegisteredPattern::new_static("opus", r"bilibili\.com(?:/zh-Hans)?/opus/(\d+)"),
         RegisteredPattern::new_static("live", r"live\.bilibili\.com/(\d+)"),
         RegisteredPattern::new_static("space_dynamic", r"space\.bilibili\.com/\d+/dynamic/(\d+)"),
-        RegisteredPattern::new_static("bangumi", r"bilibili\.com/bangumi/play/ep(\d+)"),
-        RegisteredPattern::new_static("article", r"bilibili\.com/read/cv(\d+)"),
+        RegisteredPattern::new_static(
+            "bangumi",
+            r"bilibili\.com(?:/zh-Hans)?/bangumi/play/ep(\d+)",
+        ),
+        RegisteredPattern::new_static("article", r"bilibili\.com(?:/zh-Hans)?/read/cv(\d+)"),
         RegisteredPattern::new_static("favorites", r"favlist\?fid=(\d+)"),
     ]
 }

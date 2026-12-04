@@ -280,6 +280,18 @@ pub struct DynamicMajor {
     pub major_type: String,
     pub archive: Option<DynamicArchive>,
     pub draw: Option<DynamicDraw>,
+    #[serde(default)]
+    pub opus: Option<DynamicOpus>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DynamicOpus {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<DynamicDesc>,
+    #[serde(default)]
+    pub pics: Vec<OpusPicture>,
 }
 
 #[derive(Debug, Deserialize)]

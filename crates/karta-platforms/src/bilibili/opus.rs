@@ -11,9 +11,13 @@ use karta_core::error::{ParserError, Result};
 
 use super::BilibiliParser;
 use super::api::{ApiResponse, OpusDetail, OpusModule, OpusParagraph, OpusTextNode};
+use super::dynamic::DYNAMIC_FEATURES;
 
 /// Ordered text/image body of an opus (图文动态)
 const API_OPUS_DETAIL: &str = "https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/detail";
+
+/// Upper bound on the card summary placed in `result.text`.
+const MAX_SUMMARY_CHARS: usize = 500;
 
 /// Color Bilibili uses for an image caption, treated as alt text rather than
 /// body copy.
@@ -22,19 +26,17 @@ const CAPTION_COLOR: &str = "#999999";
 impl BilibiliParser {
     /// Parse an opus (图文动态), preserving its text/image order.
     pub(super) async fn fetch_opus(&self, opus_id: &str) -> Result<ParseResult> {
-        let client = self.downloader.client();
-
         // `timezone_offset` is UTC+8 in minutes, as the web client sends.
-        let params = [("id", opus_id), ("timezone_offset", "-480")];
+        let params = [
+            ("id", opus_id),
+            ("timezone_offset", "-480"),
+            ("platform", "web"),
+            ("features", DYNAMIC_FEATURES),
+            ("web_location", "333.1330"),
+        ];
 
-        let response: ApiResponse<OpusDetail> = client
-            .get(API_OPUS_DETAIL)
-            .headers(self.get_headers().await)
-            .query(&params)
-            .send()
-            .await?
-            .json()
-            .await?;
+        let response: ApiResponse<OpusDetail> =
+            self.get_wbi_signed(API_OPUS_DETAIL, &params).await?;
 
         if response.code != 0 {
             return Err(ParserError::Api {
@@ -90,9 +92,13 @@ fn build_opus_result(detail: &OpusDetail, opus_id: &str) -> ParseResult {
         }
     }
 
+    let mut text_parts = Vec::new();
     for node in extract_nodes(&detail.item.modules) {
         match node {
-            OpusNode::Text(text) => result.add_content(Content::Text(text)),
+            OpusNode::Text(text) => {
+                text_parts.push(text.clone());
+                result.add_content(Content::Text(text));
+            }
             OpusNode::Image {
                 url,
                 alt,
@@ -111,7 +117,21 @@ fn build_opus_result(detail: &OpusDetail, opus_id: &str) -> ParseResult {
         }
     }
 
+    if !text_parts.is_empty() {
+        let summary = truncate_chars(&text_parts.join("\n\n"), MAX_SUMMARY_CHARS);
+        result = result.with_text(summary);
+    }
+
     result
+}
+
+/// Truncate to `max_chars` characters, appending an ellipsis when cut.
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    format!("{}…", truncated.trim_end())
 }
 
 fn author_module(modules: &[OpusModule]) -> Option<&super::api::OpusAuthor> {

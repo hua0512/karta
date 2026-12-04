@@ -96,6 +96,7 @@ async fn tv_link_mid_is_converted_to_the_status_id() {
         video.cover.as_deref(),
         Some("https://wx1.sinaimg.cn/orj480/cover.jpg")
     );
+    assert_eq!(video.duration, Some(42));
     assert_eq!(status.hits(), 1);
     fake.assert_no_unmatched();
 }
@@ -125,6 +126,7 @@ async fn fid_video_posts_the_play_info_component_form() {
         video.url.as_deref(),
         Some("https://f.video.weibocdn.com/test_fid_hd.mp4")
     );
+    assert_eq!(video.duration, Some(67));
 
     let request = component.last_request();
     assert_eq!(

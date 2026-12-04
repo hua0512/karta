@@ -237,7 +237,7 @@ impl BilibiliParser {
                     PAGE_NUM_RE
                         .captures(&final_url)
                         .and_then(|c| c.get(1))
-                        .and_then(|p| p.as_str().parse().ok())
+                        .map(|p| p.as_str().parse().unwrap_or(u32::MAX))
                         .unwrap_or(1)
                 } else {
                     1
@@ -304,7 +304,7 @@ impl BilibiliParser {
                 let bvid = match_result.group(1).unwrap_or("");
                 let page_num = match_result
                     .group(2)
-                    .and_then(|s| s.parse().ok())
+                    .map(|s| s.parse().unwrap_or(u32::MAX))
                     .unwrap_or(1);
                 self.fetch_video_info(bvid, None, page_num).await
             }
@@ -316,7 +316,7 @@ impl BilibiliParser {
                 let aid = match_result.group(1).unwrap_or("");
                 let page_num = match_result
                     .group(2)
-                    .and_then(|s| s.parse().ok())
+                    .map(|s| s.parse().unwrap_or(u32::MAX))
                     .unwrap_or(1);
                 self.fetch_video_info("", Some(aid), page_num).await
             }
@@ -348,7 +348,7 @@ impl BilibiliParser {
                 let bvid = match_result.group(1).unwrap_or("");
                 let page_num = match_result
                     .group(2)
-                    .and_then(|s| s.parse().ok())
+                    .map(|s| s.parse().unwrap_or(u32::MAX))
                     .unwrap_or(1);
                 self.parse_audio(bvid, page_num).await
             }

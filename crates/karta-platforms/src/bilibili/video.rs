@@ -53,7 +53,7 @@ impl BilibiliParser {
         let video = response
             .data
             .ok_or_else(|| ParserError::ContentNotFound("Video data not found".to_string()))?;
-        let selected = select_video_page(&video, page_num);
+        let selected = select_video_page(&video, page_num)?;
 
         let mut result = ParseResult::new(Platform::Bilibili)
             .with_title(&selected.title)
@@ -208,7 +208,7 @@ impl BilibiliParser {
         let video = response
             .data
             .ok_or_else(|| ParserError::ContentNotFound("Video data not found".to_string()))?;
-        let selected = select_video_page(&video, page_num);
+        let selected = select_video_page(&video, page_num)?;
         if selected.cid <= 0 {
             return Err(ParserError::ContentNotFound("No pages found".to_string()));
         }
@@ -269,19 +269,32 @@ impl BilibiliParser {
     }
 }
 
-fn select_video_page(video: &VideoInfo, page_num: u32) -> SelectedVideoPage {
-    let requested_index = page_num.saturating_sub(1) as usize;
-    let selected_page = video.pages.as_deref().and_then(|pages| {
-        if pages.is_empty() {
-            None
-        } else {
-            pages.get(requested_index % pages.len())
-        }
-    });
-    let selected_page_num = selected_page
-        .map(|page| page.page.max(1) as u32)
-        .unwrap_or(1);
-    let multipart = video.pages.as_ref().is_some_and(|pages| pages.len() > 1);
+fn select_video_page(video: &VideoInfo, page_num: u32) -> Result<SelectedVideoPage> {
+    if page_num == 0 {
+        return Err(ParserError::ContentNotFound(
+            "Invalid Bilibili page number 0: page numbers start at 1".to_string(),
+        ));
+    }
+
+    let pages = video.pages.as_deref().unwrap_or(&[]);
+    let total_pages = pages.len().max(1);
+    if (page_num as usize) > total_pages {
+        return Err(ParserError::ContentNotFound(format!(
+            "Bilibili page {page_num} out of range (video has {total_pages} page{})",
+            if total_pages == 1 { "" } else { "s" }
+        )));
+    }
+
+    let requested_index = (page_num - 1) as usize;
+    let selected_page = pages.get(requested_index);
+    let multipart = pages.len() > 1;
+    let selected_page_num = if multipart {
+        selected_page
+            .map(|page| page.page.max(1) as u32)
+            .unwrap_or(page_num)
+    } else {
+        1
+    };
 
     let title = selected_page
         .filter(|_| multipart)
@@ -302,7 +315,7 @@ fn select_video_page(video: &VideoInfo, page_num: u32) -> SelectedVideoPage {
         .unwrap_or(&video.cover)
         .to_string();
 
-    let url = if selected_page_num > 1 {
+    let url = if multipart && selected_page_num > 1 {
         format!(
             "https://www.bilibili.com/video/{}?p={}",
             video.bvid, selected_page_num
@@ -311,12 +324,12 @@ fn select_video_page(video: &VideoInfo, page_num: u32) -> SelectedVideoPage {
         format!("https://www.bilibili.com/video/{}", video.bvid)
     };
 
-    SelectedVideoPage {
+    Ok(SelectedVideoPage {
         title,
         cid,
         cover,
         url,
         duration,
         timestamp,
-    }
+    })
 }

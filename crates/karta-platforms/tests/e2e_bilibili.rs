@@ -116,13 +116,13 @@ fn assert_wbi_signed(request: &CapturedRequest, mixin_key: &str) {
         "no numeric wts in {}",
         request.uri()
     );
-    // Every value the parser signs is already URL-safe, so the sent (form
-    // encoded) and the signed (RFC 3986) spellings coincide.
+    // `query_pairs()` returns wire-encoded values (`wreq` encodes `,` as `%2C`,
+    // matching WBI percent-encoding); verify no unencoded or `+`-encoded chars.
     assert!(
         pairs.iter().all(|(_, value)| value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))),
-        "values need encoding: {}",
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.~%".contains(&b))),
+        "unexpected query encoding: {}",
         request.uri()
     );
     pairs.sort();
@@ -405,7 +405,14 @@ async fn draw_dynamic_builds_an_image_gallery() {
         ]
     );
     assert_eq!(detail.hits(), 1);
-    assert_api_headers(&detail.last_request(), None);
+    let detail_req = detail.last_request();
+    assert_api_headers(&detail_req, None);
+    assert_wbi_signed(&detail_req, MIXIN_KEY);
+    assert_eq!(detail_req.query_param("platform").as_deref(), Some("web"));
+    assert_eq!(
+        detail_req.query_param("web_location").as_deref(),
+        Some("333.1368")
+    );
     bili.fake.assert_no_unmatched();
 }
 
@@ -526,6 +533,13 @@ async fn article_dynamics_are_read_from_the_opus_endpoint() {
             .await;
 
         assert_eq!(opus.hits(), 1, "{dynamic_type}");
+        let opus_req = opus.last_request();
+        assert_wbi_signed(&opus_req, MIXIN_KEY);
+        assert_eq!(opus_req.query_param("platform").as_deref(), Some("web"));
+        assert_eq!(
+            opus_req.query_param("web_location").as_deref(),
+            Some("333.1330")
+        );
         assert_opus_fixture(&result);
         assert_eq!(
             result.url.as_deref(),
@@ -540,6 +554,7 @@ async fn article_dynamics_are_read_from_the_opus_endpoint() {
 #[track_caller]
 fn assert_opus_fixture(result: &ParseResult) {
     assert_eq!(result.title.as_deref(), Some("【测试】图文专栏标题"));
+    assert_eq!(result.text.as_deref(), Some("第一段正文\n\n第二段正文"));
     assert_eq!(result.timestamp, Some(1704153600));
     let author = result.author.as_ref().expect("author");
     assert_eq!(author.name, "测试专栏作者");
@@ -638,6 +653,7 @@ async fn article_redirecting_to_opus_keeps_the_shared_link() {
         Some("https://www.bilibili.com/read/cv523868")
     );
     assert_eq!((page.hits(), landing.hits(), opus.hits()), (1, 1, 1));
+    assert_wbi_signed(&opus.last_request(), MIXIN_KEY);
     assert_eq!(article_api.hits(), 0);
     bili.fake.assert_no_unmatched();
 }
@@ -906,5 +922,236 @@ async fn bm_audio_sends_range_omits_cookie_and_falls_back_on_567() {
         assert_eq!(req.header("referer"), Some("https://www.bilibili.com"));
         assert_eq!(req.header("cookie"), None);
     }
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn out_of_range_or_zero_page_returns_content_not_found() {
+    for input in [
+        "https://www.bilibili.com/video/BV1xx411c7mD?p=0",
+        "BV1xx411c7mD 0",
+        "https://www.bilibili.com/video/BV1xx411c7mD?p=3",
+        "BV1xx411c7mD 99",
+    ] {
+        let bili = Bili::anonymous().await;
+        bili.view();
+        let err = bili
+            .engine
+            .parse(input)
+            .await
+            .expect_err("out-of-range page must fail");
+        assert!(
+            matches!(err, ParserError::ContentNotFound(_)),
+            "{input}: got {err:?}"
+        );
+        bili.fake.assert_no_unmatched();
+    }
+}
+
+#[tokio::test]
+async fn opus_dynamic_falls_back_to_major_opus_when_opus_endpoint_fails() {
+    let bili = Bili::anonymous().await;
+    bili.fake
+        .route(
+            API,
+            "GET",
+            "/x/polymer/web-dynamic/v1/detail?id=998440765151510535",
+        )
+        .reply(Reply::ok().json(&json!({
+            "code": 0,
+            "message": "0",
+            "data": { "item": {
+                "id_str": "998440765151510535",
+                "type": "DYNAMIC_TYPE_DRAW",
+                "modules": {
+                    "module_author": dynamic_author("专栏作者", 23456789, json!(1704153600)),
+                    "module_dynamic": {
+                        "desc": null,
+                        "major": {
+                            "type": "MAJOR_TYPE_OPUS",
+                            "opus": {
+                                "title": "回退标题",
+                                "summary": { "text": "回退摘要正文" },
+                                "pics": [{ "url": "https://i0.hdslb.com/bfs/new_dyn/fallback.jpg", "width": 800, "height": 600 }]
+                            }
+                        }
+                    }
+                },
+                "orig": null
+            } }
+        })));
+    bili.fake
+        .route(
+            API,
+            "GET",
+            "/x/polymer/web-dynamic/v1/opus/detail?id=998440765151510535",
+        )
+        .reply(Reply::ok().json(&json!({ "code": -404, "message": "not found", "data": null })));
+
+    let result = bili
+        .parse("https://t.bilibili.com/998440765151510535")
+        .await;
+
+    assert_eq!(result.title.as_deref(), Some("回退标题"));
+    assert_eq!(result.text.as_deref(), Some("回退摘要正文"));
+    let [Content::Graphics(gallery)] = result.contents.as_slice() else {
+        panic!("expected fallback gallery: {:?}", result.contents);
+    };
+    assert_eq!(
+        gallery.images[0].url.as_deref(),
+        Some("https://i0.hdslb.com/bfs/new_dyn/fallback.jpg")
+    );
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn article_api_dyn_id_str_resolves_to_opus_body() {
+    let bili = Bili::anonymous().await;
+    bili.fake
+        .route(WWW, "GET", "/read/cv523868")
+        .reply(Reply::ok().content_type("text/html").body("<html></html>"));
+    let mut article_json = FIXTURES.read_json("bilibili_article_view.json");
+    article_json["data"]["dyn_id_str"] = json!("998440765151510535");
+    bili.fake
+        .route(API, "GET", "/x/article/view?id=523868")
+        .reply(Reply::ok().json(&article_json));
+    let opus = bili
+        .fake
+        .route(
+            API,
+            "GET",
+            "/x/polymer/web-dynamic/v1/opus/detail?id=998440765151510535",
+        )
+        .reply(FIXTURES.json("bilibili_opus_detail.json"));
+
+    let result = bili
+        .parse("https://www.bilibili.com/zh-Hans/read/cv523868")
+        .await;
+
+    assert_eq!(opus.hits(), 1);
+    assert_wbi_signed(&opus.last_request(), MIXIN_KEY);
+    assert_opus_fixture(&result);
+    assert_eq!(
+        result.url.as_deref(),
+        Some("https://www.bilibili.com/read/cv523868")
+    );
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn untitled_item_opus_style_dynamic_uses_inline_payload_without_extra_opus_fetch() {
+    let bili = Bili::anonymous().await;
+    bili.fake
+        .route(
+            API,
+            "GET",
+            "/x/polymer/web-dynamic/v1/detail?id=998440765151510536",
+        )
+        .reply(Reply::ok().json(&json!({
+            "code": 0,
+            "message": "0",
+            "data": { "item": {
+                "id_str": "998440765151510536",
+                "type": "DYNAMIC_TYPE_WORD",
+                "modules": {
+                    "module_author": dynamic_author("普通动态作者", 11111, json!(1704153600)),
+                    "module_dynamic": {
+                        "desc": null,
+                        "major": {
+                            "type": "MAJOR_TYPE_OPUS",
+                            "opus": {
+                                "title": null,
+                                "fold_action": ["展开", "收起"],
+                                "summary": { "text": "纯文字动态内容" },
+                                "pics": []
+                            }
+                        }
+                    }
+                },
+                "orig": null
+            } }
+        })));
+    bili.fake
+        .route(
+            API,
+            "GET",
+            "/x/polymer/web-dynamic/v1/detail?id=998440765151510537",
+        )
+        .reply(Reply::ok().json(&json!({
+            "code": 0,
+            "message": "0",
+            "data": { "item": {
+                "id_str": "998440765151510537",
+                "type": "DYNAMIC_TYPE_DRAW",
+                "modules": {
+                    "module_author": dynamic_author("图文动态作者", 22222, json!(1704153600)),
+                    "module_dynamic": {
+                        "desc": null,
+                        "major": {
+                            "type": "MAJOR_TYPE_OPUS",
+                            "opus": {
+                                "title": null,
+                                "fold_action": ["展开", "收起"],
+                                "summary": { "text": "普通带图动态" },
+                                "pics": [{ "url": "https://i0.hdslb.com/bfs/new_dyn/inline.jpg", "width": 800, "height": 600 }]
+                            }
+                        }
+                    }
+                },
+                "orig": null
+            } }
+        })));
+
+    let word = bili
+        .parse("https://t.bilibili.com/998440765151510536")
+        .await;
+    assert_eq!(word.text.as_deref(), Some("纯文字动态内容"));
+    assert!(word.contents.is_empty());
+    assert_eq!(
+        word.url.as_deref(),
+        Some("https://t.bilibili.com/998440765151510536")
+    );
+
+    let draw = bili
+        .parse("https://t.bilibili.com/998440765151510537")
+        .await;
+    assert_eq!(draw.text.as_deref(), Some("普通带图动态"));
+    let [Content::Graphics(gallery)] = draw.contents.as_slice() else {
+        panic!("expected gallery: {:?}", draw.contents);
+    };
+    assert_eq!(
+        gallery.images[0].url.as_deref(),
+        Some("https://i0.hdslb.com/bfs/new_dyn/inline.jpg")
+    );
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn article_redirect_opus_failure_does_not_retry_same_dyn_id() {
+    let bili = Bili::anonymous().await;
+    bili.fake
+        .route(WWW, "GET", "/read/cv523868")
+        .reply(Reply::redirect("/opus/998440765151510535"));
+    bili.fake.route(WWW, "GET", "/opus/998440765151510535");
+    let opus = bili
+        .fake
+        .route(
+            API,
+            "GET",
+            "/x/polymer/web-dynamic/v1/opus/detail?id=998440765151510535",
+        )
+        .reply(Reply::ok().json(&json!({ "code": -404, "message": "not found", "data": null })));
+    let mut article_json = FIXTURES.read_json("bilibili_article_view.json");
+    article_json["data"]["dyn_id_str"] = json!("998440765151510535");
+    let article_api = bili
+        .fake
+        .route(API, "GET", "/x/article/view?id=523868")
+        .reply(Reply::ok().json(&article_json));
+
+    let result = bili.parse("https://www.bilibili.com/read/cv523868").await;
+
+    assert_eq!(result.title.as_deref(), Some("【测试】专栏标题"));
+    assert_eq!(opus.hits(), 1, "same opus id must not be queried twice");
+    assert_eq!(article_api.hits(), 1);
     bili.fake.assert_no_unmatched();
 }
