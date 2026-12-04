@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use common::*;
 use karta_core::ParserError;
-use karta_core::data::{Content, ImageContent, VideoContent};
+use karta_core::data::{AudioContent, Content, ImageContent, VideoContent};
 use serde_json::json;
 use test_harness::onebot::{ApiReply, FakeBot, SELF_ID, group_msg, private_msg};
 use test_harness::{FakeUpstream, Reply, TempApp};
@@ -290,4 +290,116 @@ async fn json_card_url_is_parsed() {
     let sends = adapter.bot.calls_of("send_msg");
     assert_eq!(sends.len(), 1);
     assert!(sent_text(&sends[0]).contains("card title"));
+}
+
+#[tokio::test]
+async fn forward_all_messages_flattens_card_bundle_and_video_into_one_forward() {
+    let result = bili_result("all-in-one title")
+        .with_text("post body")
+        .with_content(Content::Image(
+            ImageContent::new().with_url("https://img.example/a.jpg"),
+        ))
+        .with_content(Content::Video(
+            VideoContent::new().with_path("/tmp/demo.mp4".into()),
+        ));
+    let parser = Arc::new(bili_parser().returning(result));
+    let adapter = start(
+        json!({
+            "forward_contents": true,
+            "forward_all_messages": true,
+        }),
+        vec![parser],
+    )
+    .await;
+
+    let event = group_msg(100, 200, BILI_LINK);
+    let id = message_id(&event);
+    adapter
+        .push_and_wait_reaction(event, REACTION_SUCCESS)
+        .await;
+
+    assert!(adapter.bot.calls_of("send_msg").is_empty());
+    let forwards = adapter.bot.calls_of("send_group_forward_msg");
+    assert_eq!(forwards.len(), 1);
+    let nodes = forwards[0].params["messages"]
+        .as_array()
+        .expect("nodes under `messages`");
+    // Flattened without nested forwards: header, body text, image, video.
+    assert_eq!(nodes.len(), 4, "{nodes:#?}");
+    assert_eq!(nodes[0]["data"]["content"][0]["type"], "text");
+    assert_eq!(nodes[1]["data"]["content"][0]["type"], "text");
+    assert_eq!(nodes[2]["data"]["content"][0]["type"], "image");
+    assert_eq!(nodes[3]["data"]["content"][0]["type"], "video");
+    assert_eq!(
+        reactions_for(&adapter.bot.calls(), id),
+        [REACTION_ACK, REACTION_SUCCESS]
+    );
+}
+
+#[tokio::test]
+async fn forward_all_messages_keeps_audio_and_uploaded_video_standalone() {
+    // Audio (`record`) cannot be placed inside QQ merged-forward nodes.
+    let audio_result = bili_result("audio title").with_content(Content::Audio(
+        AudioContent::new().with_path("/tmp/voice.mp3".into()),
+    ));
+    let adapter = start(
+        json!({ "forward_all_messages": true }),
+        vec![Arc::new(bili_parser().returning(audio_result))],
+    )
+    .await;
+
+    let event = group_msg(100, 200, BILI_LINK);
+    let id = message_id(&event);
+    adapter
+        .push_and_wait_reaction(event, REACTION_SUCCESS)
+        .await;
+
+    let forwards = adapter.bot.calls_of("send_group_forward_msg");
+    assert_eq!(forwards.len(), 1);
+    let nodes = forwards[0].params["messages"].as_array().unwrap();
+    assert_eq!(
+        nodes.len(),
+        1,
+        "only header should be forwarded: {nodes:#?}"
+    );
+    assert_eq!(nodes[0]["data"]["content"][0]["type"], "text");
+    let sends = adapter.bot.calls_of("send_msg");
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].params["message"][0]["type"], "record");
+    assert_eq!(
+        reactions_for(&adapter.bot.calls(), id),
+        [REACTION_ACK, REACTION_SUCCESS]
+    );
+
+    // `need_upload: true` must still deliver videos through upload_group_file.
+    let video_result = bili_result("video title").with_content(Content::Video(
+        VideoContent::new().with_path("/tmp/clip.mp4".into()),
+    ));
+    let adapter = start(
+        json!({ "forward_all_messages": true, "need_upload": true }),
+        vec![Arc::new(bili_parser().returning(video_result))],
+    )
+    .await;
+
+    let event = group_msg(100, 200, OTHER_BILI_LINK);
+    let id = message_id(&event);
+    adapter
+        .push_and_wait_reaction(event, REACTION_SUCCESS)
+        .await;
+
+    let forwards = adapter.bot.calls_of("send_group_forward_msg");
+    assert_eq!(forwards.len(), 1);
+    let nodes = forwards[0].params["messages"].as_array().unwrap();
+    assert_eq!(
+        nodes.len(),
+        1,
+        "video must not be put into forward: {nodes:#?}"
+    );
+    let uploads = adapter.bot.calls_of("upload_group_file");
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].params["name"], "clip.mp4");
+    assert_eq!(
+        reactions_for(&adapter.bot.calls(), id),
+        [REACTION_ACK, REACTION_SUCCESS]
+    );
 }

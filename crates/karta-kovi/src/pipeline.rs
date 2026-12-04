@@ -6,7 +6,7 @@ use kovi_onebot::MsgEvent;
 use kovi_onebot::event::PostType;
 
 use karta_core::cache::cache_key;
-use karta_core::message::{MessageOutput, MessageSegment, RenderOutput};
+use karta_core::message::{MessageOutput, MessageSegment, RenderOutput, SegmentType};
 use karta_core::{ParseResult, ParserEngine, ParserError};
 use karta_platforms::{CredentialManager, RefreshOutcome};
 
@@ -29,6 +29,7 @@ pub(crate) async fn handle_message(
     let need_upload = config.need_upload;
     let should_react = config.reaction_enabled;
     let group_blacklist_enabled = config.group_blacklist_enabled;
+    let forward_all_messages = config.forward_all_messages;
 
     // Ignore the bot's own messages. NapCat with message_sent
     // reporting delivers outgoing messages back as events; parsing
@@ -92,38 +93,114 @@ pub(crate) async fn handle_message(
                 })
             });
 
-            for output in messages.iter() {
-                let message = match output {
-                    RenderOutput::Bundle(items) => {
-                        // QQ presents a bundle as a merged forward.
-                        let report = send_forward_bundle(event, items).await;
-                        if report.sent_chunks > 0 {
-                            delivered_any = true;
+            if forward_all_messages {
+                // Flatten forwardable outputs (including inner bundles) into one
+                // merged-forward without nested forwards. Audio (`record`) nodes
+                // are not supported by QQ merged forwards, and `need_upload`
+                // requires file upload APIs, so those stay standalone.
+                let mut forward_items: Vec<MessageOutput> = Vec::new();
+                let mut forward_from_bundle: Vec<bool> = Vec::new();
+                let mut standalone_items: Vec<MessageOutput> = Vec::new();
+
+                for output in messages.iter() {
+                    let from_bundle = matches!(output, RenderOutput::Bundle(_));
+                    for message in output.messages() {
+                        if must_send_standalone(message, need_upload) {
+                            standalone_items.push(message.clone());
+                        } else {
+                            forward_items.push(message.clone());
+                            forward_from_bundle.push(from_bundle);
                         }
-                        if !report.failed_messages.is_empty() {
-                            tracing::warn!(
-                                failed = report.failed_messages.len(),
-                                "Forward chunks failed; retrying failed messages as plain text"
-                            );
-                            if reply_bundle_plain_text_fallback(event, &report.failed_messages)
+                    }
+                }
+
+                if !forward_items.is_empty() {
+                    let report = send_forward_bundle(event, &forward_items).await;
+                    if report.sent_chunks > 0 {
+                        delivered_any = true;
+                    }
+                    if !report.failed_indices.is_empty() {
+                        tracing::warn!(
+                            failed = report.failed_indices.len(),
+                            "Aggregated forward chunks failed; retrying failed outputs"
+                        );
+                        let mut pending_bundle_fallback = Vec::new();
+                        for idx in report.failed_indices {
+                            if forward_from_bundle[idx] {
+                                pending_bundle_fallback.push(forward_items[idx].clone());
+                                continue;
+                            }
+                            if !pending_bundle_fallback.is_empty() {
+                                if reply_bundle_plain_text_fallback(event, &pending_bundle_fallback)
+                                    .await
+                                {
+                                    delivered_any = true;
+                                } else {
+                                    incomplete = true;
+                                }
+                                pending_bundle_fallback.clear();
+                            }
+                            if reply_output_awaited(event, &forward_items[idx], need_upload).await {
+                                delivered_any = true;
+                            } else {
+                                incomplete = true;
+                            }
+                        }
+                        if !pending_bundle_fallback.is_empty() {
+                            if reply_bundle_plain_text_fallback(event, &pending_bundle_fallback)
                                 .await
                             {
                                 delivered_any = true;
+                            } else {
+                                incomplete = true;
                             }
                         }
-                        continue;
                     }
-                    RenderOutput::Message(message) => message,
-                };
+                }
 
-                tracing::debug!(segments = message.segments.len(), "Replying");
-                // Awaited so outputs land in order: a fire-and-forget
-                // reply lets the next awaited send (e.g. the forward
-                // bundle) overtake the rendered card image.
-                if reply_output_awaited(event, message, need_upload).await {
-                    delivered_any = true;
-                } else {
-                    incomplete = true;
+                for message in &standalone_items {
+                    if reply_output_awaited(event, message, need_upload).await {
+                        delivered_any = true;
+                    } else {
+                        incomplete = true;
+                    }
+                }
+            } else {
+                for output in messages.iter() {
+                    let message = match output {
+                        RenderOutput::Bundle(items) => {
+                            // QQ presents a bundle as a merged forward.
+                            let report = send_forward_bundle(event, items).await;
+                            if report.sent_chunks > 0 {
+                                delivered_any = true;
+                            }
+                            if !report.failed_messages.is_empty() {
+                                tracing::warn!(
+                                    failed = report.failed_messages.len(),
+                                    "Forward chunks failed; retrying failed messages as plain text"
+                                );
+                                if reply_bundle_plain_text_fallback(event, &report.failed_messages)
+                                    .await
+                                {
+                                    delivered_any = true;
+                                } else {
+                                    incomplete = true;
+                                }
+                            }
+                            continue;
+                        }
+                        RenderOutput::Message(message) => message,
+                    };
+
+                    tracing::debug!(segments = message.segments.len(), "Replying");
+                    // Awaited so outputs land in order: a fire-and-forget
+                    // reply lets the next awaited send (e.g. the forward
+                    // bundle) overtake the rendered card image.
+                    if reply_output_awaited(event, message, need_upload).await {
+                        delivered_any = true;
+                    } else {
+                        incomplete = true;
+                    }
                 }
             }
 
@@ -151,6 +228,26 @@ pub(crate) async fn handle_message(
             }
         }
     }
+}
+
+/// Whether a message must be delivered outside a QQ merged-forward node.
+///
+/// OneBot merged-forward (`MultiMsg`) nodes do not support `record` (audio)
+/// segments, and `need_upload` explicitly requests file upload APIs for
+/// standalone video/audio attachments.
+fn must_send_standalone(message: &MessageOutput, need_upload: bool) -> bool {
+    if message
+        .segments
+        .iter()
+        .any(|segment| segment.segment_type == SegmentType::Audio)
+    {
+        return true;
+    }
+    need_upload
+        && matches!(
+            message.segments.as_slice(),
+            [segment] if segment.segment_type == SegmentType::Video
+        )
 }
 
 /// Parse `text` and render the result, mapping everything into a cloneable

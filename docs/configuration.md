@@ -46,6 +46,7 @@ In the `karta` bot, an invalid `proxy` value causes the Karta plugin to log an e
 | Option | Default | Description |
 |---|---|---|
 | `forward_contents` | `true` | Bundle multi-image galleries (with captions) into a QQ merged-forward message |
+| `forward_all_messages` | `false` | Aggregate forwardable outputs of a single parse (card, text, images, video, and notices) into one QQ merged-forward message; audio (`record`) and `need_upload` files stay standalone |
 | `forward_text_threshold` | `300` | Character count above which text replies auto-bundle into a merged-forward (`0` disables) |
 | `forward_media_threshold` | `4` | Media item count above which replies auto-bundle into a merged-forward (`0` disables) |
 | `append_url` | `false` | Append the original link to parsed replies |

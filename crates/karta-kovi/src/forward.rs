@@ -62,6 +62,8 @@ pub(crate) struct ForwardSendReport {
     pub sent_chunks: usize,
     /// Messages from failed chunks, preserved in order for a fallback send.
     pub failed_messages: Vec<MessageOutput>,
+    /// Original indices of `failed_messages` in the input slice, in order.
+    pub failed_indices: Vec<usize>,
 }
 
 /// Render one chunk of bundled messages as OneBot forward nodes. Every
@@ -119,13 +121,16 @@ async fn send_forward_bundle_to(
     let mut report = ForwardSendReport {
         sent_chunks: 0,
         failed_messages: Vec::new(),
+        failed_indices: Vec::new(),
     };
 
-    for chunk in messages.chunks(MAX_FORWARD_NODES) {
+    for (chunk_idx, chunk) in messages.chunks(MAX_FORWARD_NODES).enumerate() {
         if send_forward_chunk(event, target, chunk).await {
             report.sent_chunks += 1;
         } else {
             tracing::warn!(messages = chunk.len(), "Failed to send a forward chunk");
+            let start = chunk_idx * MAX_FORWARD_NODES;
+            report.failed_indices.extend(start..start + chunk.len());
             report.failed_messages.extend_from_slice(chunk);
         }
     }

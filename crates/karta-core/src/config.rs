@@ -200,6 +200,12 @@ pub struct Config {
     #[serde(default = "default_forward_contents")]
     pub forward_contents: bool,
 
+    /// Aggregate forwardable outputs of a single parse (card, text, images,
+    /// video, and notices) into a single merged-forward message. Audio
+    /// (`record`) segments and `need_upload` files remain standalone.
+    #[serde(default)]
+    pub forward_all_messages: bool,
+
     #[serde(default = "default_reaction_enabled")]
     pub reaction_enabled: bool,
 

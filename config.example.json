@@ -53,6 +53,7 @@
   "group_blacklist_enabled": true,
 
   "forward_contents": true,
+  "forward_all_messages": false,
   "reaction_enabled": true,
   "forward_text_threshold": 300,
   "forward_media_threshold": 4,

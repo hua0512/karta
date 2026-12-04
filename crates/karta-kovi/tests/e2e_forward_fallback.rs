@@ -9,7 +9,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use karta_core::data::{Content, ImageContent};
+use karta_core::data::{Content, ImageContent, VideoContent};
 use serde_json::json;
 use test_harness::onebot::{ApiReply, group_msg};
 
@@ -110,6 +110,84 @@ async fn rejected_plain_text_fallback_reacts_failure() {
         .await;
 
     assert_eq!(adapter.bot.calls_of("send_msg").len(), 1);
+    assert_eq!(
+        reactions_for(&adapter.bot.calls(), id),
+        [REACTION_ACK, REACTION_FAILURE]
+    );
+}
+
+#[tokio::test]
+async fn forward_all_messages_image_mode_falls_back_with_card_and_video() {
+    let result = bili_result("image card video").with_content(Content::Video(
+        VideoContent::new().with_path("/tmp/demo.mp4".into()),
+    ));
+    let adapter = start(
+        json!({
+            "render_type": "image",
+            "download_media": true,
+            "emoji_enabled": false,
+            "forward_all_messages": true,
+            "append_url": false,
+        }),
+        vec![Arc::new(bili_parser().returning(result))],
+    )
+    .await;
+    for action in GROUP_FORWARD_ACTIONS {
+        adapter.bot.script(action, ApiReply::unsupported());
+    }
+
+    let event = group_msg(100, 200, BILI_LINK);
+    let id = message_id(&event);
+    adapter
+        .push_and_wait_reaction(event, REACTION_SUCCESS)
+        .await;
+
+    let sends = adapter.bot.calls_of("send_msg");
+    assert_eq!(sends.len(), 2, "{sends:#?}");
+    assert_eq!(sends[0].params["message"][0]["type"], "image");
+    assert_eq!(sends[1].params["message"][0]["type"], "video");
+    assert_eq!(
+        reactions_for(&adapter.bot.calls(), id),
+        [REACTION_ACK, REACTION_SUCCESS]
+    );
+}
+
+#[tokio::test]
+async fn forward_all_messages_partial_fallback_loss_reacts_failure() {
+    // Card PNG succeeds on fallback, but the image-only inner bundle has no
+    // plain text to fall back on, so the delivery is incomplete.
+    let result = bili_result("card + gallery").with_content(Content::Image(
+        ImageContent::new().with_path("/tmp/photo.jpg".into()),
+    ));
+    let adapter = start(
+        json!({
+            "render_type": "image",
+            "download_media": true,
+            "emoji_enabled": false,
+            "forward_contents": true,
+            "forward_all_messages": true,
+            "append_url": false,
+        }),
+        vec![Arc::new(bili_parser().returning(result))],
+    )
+    .await;
+    for action in GROUP_FORWARD_ACTIONS {
+        adapter.bot.script(action, ApiReply::unsupported());
+    }
+
+    let event = group_msg(100, 200, BILI_LINK);
+    let id = message_id(&event);
+    adapter
+        .push_and_wait_reaction(event, REACTION_FAILURE)
+        .await;
+
+    let sends = adapter.bot.calls_of("send_msg");
+    assert_eq!(
+        sends.len(),
+        1,
+        "card PNG must still be delivered: {sends:#?}"
+    );
+    assert_eq!(sends[0].params["message"][0]["type"], "image");
     assert_eq!(
         reactions_for(&adapter.bot.calls(), id),
         [REACTION_ACK, REACTION_FAILURE]

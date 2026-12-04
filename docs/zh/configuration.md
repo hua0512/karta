@@ -45,6 +45,7 @@ Karta 从工作目录下的 `data/karta/config.json` 读取配置。首次启动
 | 选项 | 默认值 | 说明 |
 |---|---|---|
 | `forward_contents` | `true` | 将图集（连同文字说明）打包发送——在 QQ 上表现为合并转发消息 |
+| `forward_all_messages` | `false` | 将单次解析产出的可转发内容（卡片图、正文、图片、视频与提示消息）聚合为同一条 QQ 合并转发消息发送；音频（`record`）及 `need_upload` 文件仍单独发送 |
 | `forward_text_threshold` | `300` | 文本长度超过该字符数时自动转为合并转发（`0` 表示禁用） |
 | `forward_media_threshold` | `4` | 媒体条数超过该值时自动转为合并转发（`0` 表示禁用） |
 | `append_url` | `false` | 在解析结果末尾附带原始链接 |
