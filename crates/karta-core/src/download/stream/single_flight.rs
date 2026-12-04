@@ -8,7 +8,7 @@ use tokio::sync::OwnedMutexGuard;
 /// single download: the first caller holds the key while it works, later
 /// callers wait on the same key and then re-check the cache.
 #[derive(Default)]
-pub(super) struct SingleFlight {
+pub(crate) struct SingleFlight {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -19,7 +19,7 @@ impl SingleFlight {
     /// map only grows with concurrently active keys. (A future cancelled while
     /// still waiting inside `acquire` may leave an unlocked entry behind; it is
     /// tiny and reused verbatim by the next request for the same key.)
-    pub(super) async fn acquire(&self, key: &str) -> SingleFlightGuard<'_> {
+    pub(crate) async fn acquire(&self, key: &str) -> SingleFlightGuard<'_> {
         let lock = self
             .locks
             .lock()
@@ -36,7 +36,7 @@ impl SingleFlight {
     }
 }
 
-pub(super) struct SingleFlightGuard<'a> {
+pub(crate) struct SingleFlightGuard<'a> {
     flights: &'a SingleFlight,
     key: String,
     lock: Arc<tokio::sync::Mutex<()>>,

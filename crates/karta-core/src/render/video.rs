@@ -101,7 +101,15 @@ pub(crate) async fn resolve_video_segment(
     fallback: CoverFallback,
 ) -> Option<MessageSegment> {
     let headers = video_download_headers(&video, platform);
-    match plan_video_action(&video) {
+    let action = plan_video_action(&video);
+    if !matches!(action, VideoAction::LocalFile(_) | VideoAction::CoverOnly)
+        && let Some(duration) = video.duration
+        && let Err(e) = downloader.check_duration(duration)
+    {
+        tracing::warn!(duration, "Skipping video download: {e}");
+        return download_failure(&e, &video, fallback);
+    }
+    match action {
         VideoAction::LocalFile(path) => Some(MessageSegment::video_file(path)),
         VideoAction::Merge {
             video_urls,
@@ -206,5 +214,42 @@ fn video_download_headers(video: &VideoContent, platform: Platform) -> wreq::hea
     match video.download_headers.as_deref() {
         Some(pairs) if !pairs.is_empty() => http::headers_from_pairs(pairs),
         _ => http::download_headers_for_platform(platform),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::config::Config;
+    use crate::download::StreamDownloader;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_video_segment_rejects_videos_over_duration_limit_before_download() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = Config {
+            duration_maximum: 60,
+            ..Config::default()
+        };
+        let downloader = Arc::new(StreamDownloader::new(&config, dir.path()).expect("downloader"));
+        let video = VideoContent::new()
+            .with_url("http://127.0.0.1:1/never-fetched.mp4")
+            .with_duration(120);
+
+        let segment =
+            resolve_video_segment(video, downloader, Platform::Weibo, CoverFallback::Degrade)
+                .await
+                .expect("limit notice segment");
+
+        assert!(segment.is_failure_notice);
+        assert!(
+            segment
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("上限 60 秒")),
+            "{segment:?}"
+        );
     }
 }

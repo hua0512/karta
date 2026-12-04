@@ -399,3 +399,65 @@ async fn ffmpeg_inputs_stay_cached_for_other_requests() {
     assert!(clip_input.exists(), "BGM mixing removed the shared clip");
     assert!(bgm_input.exists(), "BGM mixing removed the BGM input");
 }
+
+#[tokio::test]
+async fn coverless_video_extracts_frame_for_card_without_downloading_twice() {
+    let fake = FakeUpstream::start().await;
+    let video_route = fake
+        .route(CDN, "GET", "/no-cover.mp4")
+        .reply(Reply::ok().body(b"video-bytes".to_vec()));
+    let mut jpeg = Vec::new();
+    image::RgbImage::from_pixel(160, 90, image::Rgb([40, 120, 200]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let ffmpeg = FakeTool::new()
+        .writes(OutputArg::Last, jpeg)
+        .requires_files_after("-i")
+        .install(tools.path(), "ffmpeg");
+    let app = app_with_ffmpeg(
+        &ffmpeg,
+        json!({ "render_type": "image", "emoji_enabled": false }),
+    );
+    let result = ParseResult::new(Platform::Douyin)
+        .with_title("无封面视频")
+        .with_content(Content::Video(
+            VideoContent::new().with_url(stream_url("/no-cover.mp4")),
+        ));
+    let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
+
+    let outputs = engine.render(&result).await.unwrap();
+
+    assert_eq!(outputs.len(), 2, "{outputs:?}");
+    let card_segment = &outputs[0].messages()[0].segments[0];
+    assert_eq!(card_segment.segment_type, SegmentType::Image);
+    let card_path = card_segment
+        .file_path
+        .as_ref()
+        .expect("card image should be saved to disk");
+    let card = image::open(card_path).expect("card is a PNG").to_rgba8();
+    assert!(
+        card.pixels().any(|p| {
+            (i32::from(p[0]) - 40).abs() <= 15
+                && (i32::from(p[1]) - 120).abs() <= 15
+                && (i32::from(p[2]) - 200).abs() <= 15
+        }),
+        "extracted JPEG cover pixels must be drawn on the rendered card"
+    );
+    assert_eq!(
+        outputs[1].messages()[0].segments[0].segment_type,
+        SegmentType::Video
+    );
+    assert_eq!(video_route.hits(), 1, "video must only be downloaded once");
+    let runs = ffmpeg.invocations();
+    assert_eq!(runs.len(), 1, "cover extracted once");
+    assert!(
+        runs[0].windows(2).any(|w| w == ["-update", "1"]),
+        "image2 muxer should pass `-update 1`: {:?}",
+        runs[0]
+    );
+    fake.assert_no_unmatched();
+}

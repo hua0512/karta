@@ -100,7 +100,11 @@ impl FontInfo {
             match segment {
                 TextSegment::Text(part) => {
                     for c in part.chars() {
-                        width += self.get_char_width(c);
+                        match c {
+                            '\t' => width += self.get_char_width(' '),
+                            '\u{FE0F}' => {}
+                            _ => width += self.get_char_width(c),
+                        }
                     }
                 }
                 TextSegment::Emoji { .. } => {
@@ -420,5 +424,5 @@ pub struct RenderResources {
     /// Prebuilt compact font set for nested repost sections (shares cached advances)
     pub repost_fonts: FontSet,
     /// Platform logos (pre-scaled to fit the header bounding box)
-    pub logos: HashMap<Platform, RgbaImage>,
+    pub logos: Arc<HashMap<Platform, RgbaImage>>,
 }

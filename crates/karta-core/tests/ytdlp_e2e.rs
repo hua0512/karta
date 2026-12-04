@@ -86,3 +86,116 @@ async fn unlimited_size_sends_no_filesize_cap() {
         runs[1]
     );
 }
+
+#[tokio::test]
+async fn concurrent_downloads_for_the_same_url_coalesce_to_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let ytdlp = fake_ytdlp(dir.path());
+    let downloader = YtdlpDownloader::with_config(YtdlpConfig {
+        ytdlp_path: ytdlp.path_string(),
+        output_dir: dir.path().join("out"),
+        ..YtdlpConfig::default()
+    });
+
+    let (first, second, third) = tokio::join!(
+        downloader.download_video(URL),
+        downloader.download_video(URL),
+        downloader.download_video(URL),
+    );
+    let first = first.unwrap();
+    assert_eq!(first, second.unwrap());
+    assert_eq!(first, third.unwrap());
+    assert_eq!(std::fs::read(&first).unwrap(), b"media");
+
+    // One `--dump-json` plus one download invocation shared by all callers.
+    let runs = ytdlp.invocations();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+}
+
+#[tokio::test]
+async fn failed_download_does_not_poison_output_path_or_leave_staging_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("flaky-yt-dlp");
+    let marker = dir.path().join("failed-once");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+out=""
+ext="flac"
+prev=""
+for arg in "$@"; do
+    if [ "$arg" = "--dump-json" ]; then
+        echo '{{"title":"t","duration":5}}'
+        exit 0
+    fi
+    if [ "$prev" = "-o" ]; then
+        out="$arg"
+    fi
+    prev="$arg"
+done
+target=$(printf '%s' "$out" | sed "s/%(ext)s/$ext/g")
+if [ ! -f "{marker}" ]; then
+    touch "{marker}"
+    printf 'partial' > "$target"
+    echo "simulated failure" >&2
+    exit 1
+fi
+printf 'complete' > "$target"
+exit 0
+"#,
+            marker = marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Wait out any transient ETXTBSY if a sibling test forked while the script
+    // was open for writing.
+    for _ in 0..1000 {
+        match std::process::Command::new(&script)
+            .arg("--dump-json")
+            .output()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::yield_now();
+            }
+            result => {
+                result.unwrap();
+                break;
+            }
+        }
+    }
+
+    let out_dir = dir.path().join("out");
+    let downloader = YtdlpDownloader::with_config(YtdlpConfig {
+        ytdlp_path: script.to_string_lossy().into_owned(),
+        output_dir: out_dir.clone(),
+        ..YtdlpConfig::default()
+    });
+
+    // First attempt writes partial data into staging and fails.
+    downloader
+        .download_audio(URL)
+        .await
+        .expect_err("first run must fail");
+    let leftovers: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed run must leave neither output nor staging dir: {leftovers:?}"
+    );
+
+    // Retry must succeed cleanly without seeing the partial write.
+    let audio = downloader.download_audio(URL).await.unwrap();
+    assert_eq!(std::fs::read(&audio).unwrap(), b"complete");
+    let entries: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries, vec![audio]);
+}

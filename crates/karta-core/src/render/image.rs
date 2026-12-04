@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -46,10 +46,10 @@ use self::text::EmojiImageMap;
 use self::types::*;
 use self::utils::*;
 
-use super::{RenderOptions, Renderer, hydrate_media, save_png_to_cache};
+use super::{RenderOptions, Renderer, hydrate_media, hydrate_media_for_render, save_png_to_cache};
 
-/// Global resources (loaded once)
-static RESOURCES: OnceLock<RenderResources> = OnceLock::new();
+/// Global default resources (loaded once)
+static RESOURCES: OnceLock<Arc<RenderResources>> = OnceLock::new();
 
 /// Concurrent emoji CDN fetches per card render.
 const EMOJI_FETCH_CONCURRENCY: usize = 4;
@@ -64,6 +64,7 @@ pub struct ImageRenderer {
     data_path: PathBuf,
     options: RenderOptions,
     emoji_source: EmojiSource,
+    resources: Arc<RenderResources>,
 }
 
 impl ImageRenderer {
@@ -88,12 +89,29 @@ impl ImageRenderer {
         options: RenderOptions,
         emoji_config: EmojiConfig,
     ) -> Self {
-        // Initialize resources on first use
-        let _ = RESOURCES.get_or_init(|| load_resources(&data_path));
+        let default_resources =
+            Arc::clone(RESOURCES.get_or_init(|| Arc::new(load_resources(&data_path))));
+        let resources = options
+            .custom_font
+            .as_deref()
+            .map(str::trim)
+            .filter(|font| !font.is_empty())
+            .and_then(|custom_font| {
+                let font = load_custom_font(&data_path, custom_font)?;
+                let fonts = FontSet::new(font);
+                let repost_fonts = fonts.repost();
+                Some(Arc::new(RenderResources {
+                    fonts,
+                    repost_fonts,
+                    logos: Arc::clone(&default_resources.logos),
+                }))
+            })
+            .unwrap_or(default_resources);
         Self {
             data_path,
             options,
             emoji_source: EmojiSource::new(emoji_config),
+            resources,
         }
     }
 
@@ -135,7 +153,7 @@ impl ImageRenderer {
         T: Send + 'static,
         F: FnOnce(RgbaImage) -> RenderResult<T> + Send + 'static,
     {
-        let resources = RESOURCES.get().expect("Resources not initialized");
+        let resources = Arc::clone(&self.resources);
 
         // Fetch emoji images up front (network I/O) so the blocking draw
         // path below stays purely synchronous.
@@ -148,7 +166,7 @@ impl ImageRenderer {
         tokio::task::spawn_blocking(move || {
             let img = create_card_image_sync(
                 &result,
-                resources,
+                &resources,
                 true,
                 &emoji_images,
                 header_style,
@@ -349,7 +367,10 @@ impl Renderer for ImageRenderer {
     ) -> RenderResult<Vec<RenderOutput>> {
         let mut messages = Vec::new();
 
-        let hydrated = self.prepare_card(result, downloader).await?;
+        let hydrated_media =
+            hydrate_media_for_render(result.clone(), downloader, &self.options).await?;
+        let hydrated = hydrated_media.result;
+        let resolved_videos = hydrated_media.resolved_videos;
 
         // Render card image
         match self.render_card(&hydrated, downloader).await {
@@ -387,7 +408,14 @@ impl Renderer for ImageRenderer {
 
         // Also send media files
         if self.options.download_media {
-            super::append_media_messages(&mut messages, &hydrated, downloader, &self.options).await;
+            super::append_media_messages(
+                &mut messages,
+                &hydrated,
+                downloader,
+                &self.options,
+                resolved_videos,
+            )
+            .await;
         }
 
         if self.options.use_base64 {
@@ -417,8 +445,42 @@ fn load_resources(data_path: &Path) -> RenderResources {
     RenderResources {
         fonts,
         repost_fonts,
-        logos,
+        logos: Arc::new(logos),
     }
+}
+
+/// Resolve and load a user-configured custom font path.
+///
+/// Absolute paths are tried directly; relative paths are searched under
+/// `data_path`, `data_path/resources/fonts`, the current working directory,
+/// and `resources/fonts`.
+fn load_custom_font(data_path: &Path, configured: &str) -> Option<font::Font> {
+    let path = Path::new(configured);
+    let candidates: Vec<PathBuf> = if path.is_absolute() {
+        vec![path.to_path_buf()]
+    } else {
+        vec![
+            data_path.join(path),
+            data_path.join("resources/fonts").join(path),
+            path.to_path_buf(),
+            PathBuf::from("resources/fonts").join(path),
+        ]
+    };
+
+    for candidate in &candidates {
+        if let Ok(font_data) = std::fs::read(candidate)
+            && let Some(font) = font::Font::new(font_data)
+        {
+            tracing::info!("Loaded custom font from {:?}", candidate);
+            return Some(font);
+        }
+    }
+
+    tracing::warn!(
+        custom_font = configured,
+        "Failed to load custom font; falling back to default font"
+    );
+    None
 }
 
 /// Load the font: an override under `data_path` or the working directory,
@@ -538,4 +600,29 @@ fn load_logos(data_path: &Path) -> HashMap<Platform, RgbaImage> {
 
     tracing::info!("Loaded {} platform logos", logos.len());
     logos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMBEDDED_FONT: &[u8] =
+        include_bytes!("../../../../resources/fonts/HYSongYunLangHeiW-1.ttf");
+
+    #[test]
+    fn load_custom_font_resolves_data_dir_and_absolute_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fonts_dir = dir.path().join("resources/fonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        let rel_font = fonts_dir.join("custom.ttf");
+        std::fs::write(&rel_font, EMBEDDED_FONT).unwrap();
+
+        assert!(load_custom_font(dir.path(), "custom.ttf").is_some());
+        assert!(load_custom_font(dir.path(), rel_font.to_str().unwrap()).is_some());
+
+        let broken = dir.path().join("broken.ttf");
+        std::fs::write(&broken, b"not a font").unwrap();
+        assert!(load_custom_font(dir.path(), "broken.ttf").is_none());
+        assert!(load_custom_font(dir.path(), "missing.ttf").is_none());
+    }
 }

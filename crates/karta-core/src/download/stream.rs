@@ -20,7 +20,7 @@ mod single_flight;
 mod transfer;
 
 use extensions::{audio_extension_from_url, image_extension_from_url, video_extension_from_url};
-use single_flight::SingleFlight;
+pub(crate) use single_flight::SingleFlight;
 use transfer::{DownloadTransfer, finalize_part, part_path};
 
 /// Progress callback type for download progress reporting
@@ -593,6 +593,31 @@ impl StreamDownloader {
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
         self.download_image(url, headers).await
+    }
+
+    /// Extract and cache a JPEG cover frame from a local video file.
+    pub async fn extract_video_cover(&self, video_path: &Path) -> Result<PathBuf, DownloadError> {
+        let cache_key = FileCache::key_from_url(&format!("cover:{}", video_path.to_string_lossy()));
+        let output_path = self.file_cache.get_path(&cache_key, "jpg");
+
+        let _flight = self.flights.acquire(&output_path.to_string_lossy()).await;
+
+        if let Some(cached_path) = self.file_cache.get(&cache_key, "jpg") {
+            tracing::debug!("Cache hit for extracted video cover");
+            return Ok(cached_path);
+        }
+
+        if let Some(parent) = output_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let part = part_path(&output_path);
+        let result = match self.ffmpeg.extract_video_cover(video_path, &part).await {
+            Ok(()) => self.check_output_size(&part).await,
+            Err(e) => Err(e),
+        };
+
+        finalize_part(result, &part, &output_path).await
     }
 }
 

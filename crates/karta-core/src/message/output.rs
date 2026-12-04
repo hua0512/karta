@@ -68,6 +68,11 @@ impl MessageOutput {
         }
     }
 
+    /// Create a message from a list of segments
+    pub fn with_segments(segments: Vec<MessageSegment>) -> Self {
+        Self { segments }
+    }
+
     /// Add a segment to the message
     pub fn push(&mut self, segment: MessageSegment) {
         self.segments.push(segment);

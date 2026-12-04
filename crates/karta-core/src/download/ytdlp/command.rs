@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -94,12 +95,6 @@ impl YtdlpDownloader {
             .join(generate_filename(url, kind.output_extension()))
     }
 
-    fn output_template_path(&self, url: &str, kind: DownloadKind) -> PathBuf {
-        self.config
-            .output_dir
-            .join(generate_filename(url, kind.template_extension()))
-    }
-
     fn build_download_command(
         &self,
         url: &str,
@@ -173,15 +168,29 @@ impl YtdlpDownloader {
         self.check_duration_limit(&info)?;
 
         let output_path = self.output_path(url, kind);
-        if output_path.exists() {
+        let _flight = self.flights.acquire(&output_path.to_string_lossy()).await;
+        if tokio::fs::try_exists(&output_path).await.unwrap_or(false) {
             return Ok(output_path);
         }
 
-        let output_template = self.output_template_path(url, kind);
-        let cmd = self.build_download_command(url, kind, &output_template);
+        tokio::fs::create_dir_all(&self.config.output_dir).await?;
+
+        // Stage inside `output_dir` (same filesystem for atomic rename) so
+        // concurrent callers or failed/killed yt-dlp runs can never observe or
+        // leave behind a partial file at `output_path`.
+        let stem = cache_key(url);
+        let staging = StagingDir::create_in(&self.config.output_dir, &stem).await?;
+        let staged_template = staging
+            .path()
+            .join(generate_filename(url, kind.template_extension()));
+        let staged_output = staging
+            .path()
+            .join(generate_filename(url, kind.output_extension()));
+
+        let cmd = self.build_download_command(url, kind, &staged_template);
         let output = Self::run_command(cmd, kind.failure_context()).await?;
 
-        if !output_path.exists() {
+        if !tokio::fs::try_exists(&staged_output).await.unwrap_or(false) {
             return Err(missing_output_error(
                 self.config.max_size,
                 &output.stdout,
@@ -189,7 +198,58 @@ impl YtdlpDownloader {
             ));
         }
 
+        tokio::fs::rename(&staged_output, &output_path).await?;
+        staging.cleanup().await;
+
         Ok(output_path)
+    }
+}
+
+/// Per-invocation staging directory inside `output_dir`.
+///
+/// Removed asynchronously on the normal path via [`Self::cleanup`], with a
+/// synchronous `Drop` fallback so errors, timeouts, and dropped futures never
+/// leave partial yt-dlp outputs behind.
+struct StagingDir {
+    path: PathBuf,
+    cleaned: bool,
+}
+
+impl StagingDir {
+    async fn create_in(parent: &Path, stem: &str) -> std::io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        loop {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".karta-ytdlp-{stem}-{pid}-{seq}"));
+            match tokio::fs::create_dir(&path).await {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        cleaned: false,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn cleanup(mut self) {
+        self.cleaned = true;
+        let _ = tokio::fs::remove_dir_all(&self.path).await;
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 

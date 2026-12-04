@@ -13,6 +13,7 @@ use tokio::process::Command;
 
 use crate::cache::Cache;
 use crate::constants::{DEFAULT_CACHE_SIZE, DEFAULT_MAX_SIZE_MB};
+use crate::download::stream::SingleFlight;
 use crate::error::{DownloadError, DownloadResult};
 
 mod command;
@@ -108,6 +109,8 @@ pub struct YtdlpDownloader {
     /// LRU cache for video info, bounded so long-running processes cannot
     /// accumulate one entry per URL ever seen
     info_cache: Arc<Cache<String, VideoInfo>>,
+    /// Coalesces concurrent metadata lookups and downloads for the same target.
+    flights: Arc<SingleFlight>,
 }
 
 impl YtdlpDownloader {
@@ -126,6 +129,7 @@ impl YtdlpDownloader {
         Self {
             config,
             info_cache: Arc::new(Cache::new(DEFAULT_CACHE_SIZE)),
+            flights: Arc::new(SingleFlight::default()),
         }
     }
 
@@ -175,6 +179,11 @@ impl YtdlpDownloader {
     /// Extract video information without downloading
     pub async fn extract_info(&self, url: &str) -> DownloadResult<VideoInfo> {
         // Check cache first
+        if let Some(info) = self.info_cache.get_cloned(&url.to_string()) {
+            return Ok(info);
+        }
+
+        let _flight = self.flights.acquire(&format!("info:{url}")).await;
         if let Some(info) = self.info_cache.get_cloned(&url.to_string()) {
             return Ok(info);
         }

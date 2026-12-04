@@ -363,4 +363,50 @@ impl FFmpeg {
 
         Self::check(&output, "FFmpeg audio extraction")
     }
+
+    /// Extract a single JPEG frame from a video for use as a fallback cover.
+    ///
+    /// Seeks to 1 second first to avoid leading black fade-in frames, then
+    /// falls back to the opening frame (`00:00:00`) for clips shorter than a
+    /// second.
+    pub async fn extract_video_cover(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+    ) -> Result<(), DownloadError> {
+        let input_str = input_path
+            .to_str()
+            .ok_or_else(|| DownloadError::FFmpeg("Invalid input path".to_string()))?;
+        let output_str = output_path
+            .to_str()
+            .ok_or_else(|| DownloadError::FFmpeg("Invalid output path".to_string()))?;
+
+        let mut last_output = None;
+        for seek in ["00:00:01", "00:00:00"] {
+            let output = self
+                .exec([
+                    "-y", "-ss", seek, "-i", input_str, "-vframes", "1", "-q:v", "2",
+                    // Explicit format/codec + `-update 1` so staging `.part`
+                    // paths and `%` characters in `data_path` work cleanly.
+                    "-f", "image2", "-update", "1", "-c:v", "mjpeg", output_str,
+                ])
+                .await?;
+
+            if output.status.success()
+                && tokio::fs::metadata(output_path)
+                    .await
+                    .is_ok_and(|meta| meta.len() > 0)
+            {
+                return Ok(());
+            }
+            last_output = Some(output);
+        }
+
+        if let Some(output) = last_output {
+            Self::check(&output, "FFmpeg cover extraction")?;
+        }
+        Err(DownloadError::FFmpeg(
+            "FFmpeg cover extraction produced no frame".to_string(),
+        ))
+    }
 }

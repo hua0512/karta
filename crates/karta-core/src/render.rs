@@ -22,7 +22,7 @@ use crate::error::RenderResult;
 use crate::message::RenderOutput;
 
 pub(crate) use cache::save_png_to_cache;
-pub(crate) use media::{append_media_messages, hydrate_media};
+pub(crate) use media::{append_media_messages, hydrate_media, hydrate_media_for_render};
 pub(crate) use text_utils::split_text_segments;
 
 /// Maximum characters per text message / bundled message (QQ payload limit).
@@ -41,6 +41,7 @@ pub struct RenderOptions {
     pub forward_text_threshold: usize,
     pub forward_media_threshold: usize,
     pub download_concurrency: usize,
+    pub custom_font: Option<String>,
     pub emoji_enabled: bool,
     pub emoji_style: EmojiStyleConfig,
     /// Custom emoji CDN URL (overrides the style's default CDNs). Carried in
@@ -62,6 +63,7 @@ impl From<&Config> for RenderOptions {
             forward_text_threshold: config.forward_text_threshold,
             forward_media_threshold: config.forward_media_threshold,
             download_concurrency: config.download_concurrency,
+            custom_font: config.custom_font.clone(),
             emoji_enabled: config.emoji_enabled,
             emoji_style: config.emoji_style,
             emoji_cdn_url: config.emoji_cdn_url.clone(),

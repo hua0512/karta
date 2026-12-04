@@ -1,11 +1,30 @@
 //! Text rendering utilities with CJK and emoji support
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use image::{RgbaImage, imageops};
 
 use super::emoji::{TextSegment, segment_text};
 use super::types::FontInfo;
+
+/// Normalize a plain-text (non-emoji) run by replacing tabs with spaces and
+/// stripping stray U+FE0F variation selectors that would otherwise draw as
+/// missing-glyph boxes.
+fn sanitize_text_run(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\t', '\u{FE0F}']) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push(' '),
+            '\u{FE0F}' => {}
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
 
 /// Emoji string -> base emoji image, prefetched asynchronously before the
 /// blocking draw path runs. An empty map means "draw text glyphs only".
@@ -46,8 +65,9 @@ pub fn wrap_text(text: &str, max_width: u32, font: &FontInfo) -> Vec<String> {
         for segment in segments {
             match segment {
                 TextSegment::Text(text_part) => {
-                    // Process each character in the text part
-                    for c in text_part.chars() {
+                    // Process each character in the sanitized text part
+                    let clean = sanitize_text_run(&text_part);
+                    for c in clean.chars() {
                         let char_width = font.get_char_width(c);
 
                         // If current line is empty, always add the character
@@ -160,8 +180,9 @@ fn draw_line(
     emoji_images: &EmojiImageMap,
 ) {
     if emoji_images.is_empty() {
+        let clean = sanitize_text_run(line);
         font.font
-            .draw_weighted(img, font.fill, x, y, font.size, font.embolden, line);
+            .draw_weighted(img, font.fill, x, y, font.size, font.embolden, &clean);
         return;
     }
 
@@ -171,6 +192,7 @@ fn draw_line(
     for segment in segment_text(line) {
         match segment {
             TextSegment::Text(text) => {
+                let clean = sanitize_text_run(&text);
                 let advance = font.font.draw_weighted(
                     img,
                     font.fill,
@@ -178,7 +200,7 @@ fn draw_line(
                     y,
                     font.size,
                     font.embolden,
-                    &text,
+                    &clean,
                 );
                 current_x += advance;
             }
@@ -203,6 +225,7 @@ fn draw_line(
                     imageops::overlay(img, emoji_img, current_x as i64, emoji_y.max(0) as i64);
                     current_x += emoji_size as i32;
                 } else {
+                    let clean = sanitize_text_run(&emoji);
                     let advance = font.font.draw_weighted(
                         img,
                         font.fill,
@@ -210,7 +233,7 @@ fn draw_line(
                         y,
                         font.size,
                         font.embolden,
-                        &emoji,
+                        &clean,
                     );
                     current_x += advance.max(emoji_size as i32);
                 }
@@ -251,10 +274,17 @@ mod tests {
                 48,
                 &["你好。", "世界"],
             ),
+            (
+                "tabs become spaces and stray variation selectors are stripped",
+                "a\tb\u{FE0F}c",
+                1000,
+                &["a bc"],
+            ),
         ];
         if cfg!(feature = "emoji") {
             cases.push(("emoji fits", "Hello 😀 World", 1000, &["Hello 😀 World"]));
             cases.push(("emoji wraps", "😀😀", 24, &["😀", "😀"]));
+            cases.push(("emoji keeps its variation selector", "❤️", 1000, &["❤️"]));
         }
         let font = test_font();
         for (case, text, width, expected) in cases {
