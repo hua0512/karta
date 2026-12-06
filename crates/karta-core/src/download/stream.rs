@@ -9,7 +9,7 @@ use wreq_util::Emulation;
 
 use crate::cache::FileCache;
 use crate::config::Config;
-use crate::constants::{DEFAULT_TIMEOUT, DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT};
+use crate::constants::{CONNECT_TIMEOUT, DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT};
 use crate::error::DownloadError;
 use crate::http;
 
@@ -65,8 +65,9 @@ impl StreamDownloader {
         })
     }
 
-    /// The HTTP client builder `new` uses: browser emulation, redirect and
-    /// timeout policy, and the configured proxy (an invalid proxy is an error).
+    /// The HTTP client builder `new` uses: browser emulation, redirect,
+    /// transport retry, rotating DNS, timeout policy, and the configured proxy
+    /// (an invalid proxy is an error).
     ///
     /// Exposed so tests can layer interception (DNS, TLS) on top of the
     /// production policy and pass the result to [`Self::with_client`].
@@ -77,8 +78,10 @@ impl StreamDownloader {
         let mut client_builder = Client::builder()
             .emulation(Emulation::Chrome131)
             .redirect(Policy::limited(20))
+            .retry(http::transport_retry_policy())
+            .dns_resolver(http::RotatingDnsResolver::new())
             .timeout(Duration::from_secs(DOWNLOAD_TIMEOUT))
-            .connect_timeout(Duration::from_secs(DEFAULT_TIMEOUT))
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT))
             .gzip(true)
             .brotli(true);
 

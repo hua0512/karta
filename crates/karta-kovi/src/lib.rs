@@ -90,7 +90,15 @@ pub async fn register_plugin_with(options: PluginOptions) {
     }
 
     // Initialize credential manager for Bilibili
-    let cm_client = match wreq::Client::builder().cookie_store(true).build() {
+    let cm_client = match wreq::Client::builder()
+        .cookie_store(true)
+        .connect_timeout(std::time::Duration::from_secs(
+            karta_core::constants::CONNECT_TIMEOUT,
+        ))
+        .dns_resolver(karta_core::http::RotatingDnsResolver::new())
+        .retry(karta_core::http::transport_retry_policy())
+        .build()
+    {
         Ok(client) => client,
         Err(e) => {
             // Degrade rather than abort: only Bilibili credential handling

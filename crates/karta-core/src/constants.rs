@@ -104,6 +104,9 @@ pub const MOBILE_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 lik
 /// Default request timeout in seconds
 pub const DEFAULT_TIMEOUT: u64 = 30;
 
+/// Connection establishment timeout in seconds (DNS, TCP, proxy tunnel, and TLS handshake)
+pub const CONNECT_TIMEOUT: u64 = 10;
+
 /// Default per-parse timeout in seconds (covers the full parse operation)
 pub const DEFAULT_PARSE_TIMEOUT: u64 = 60;
 

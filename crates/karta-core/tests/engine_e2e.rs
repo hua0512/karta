@@ -1,7 +1,9 @@
 //! `ParserEngine` end to end with fake parsers: matching, the parse cache and
 //! timeout, config loading, and the HTTP retry helper parsers share.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use karta_core::config::{AccessMode, BiliVideoCodec, BiliVideoQuality, EmojiStyleConfig};
@@ -9,6 +11,9 @@ use karta_core::download::StreamDownloader;
 use karta_core::{Config, ParseResult, ParserEngine, ParserError, Platform, RenderType};
 use serde_json::json;
 use test_harness::{FakeParser, FakeUpstream, Reply, TempApp};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use wreq::dns::{Addrs, Name, Resolve, Resolving};
 use wreq::header::HeaderMap;
 
 const LINK: &str = "https://www.bilibili.com/video/BV1xx411c7mD";
@@ -272,4 +277,201 @@ async fn get_with_redirect_follows_despite_client_policy() {
     assert_eq!(response.uri().to_string(), "https://example.com/final");
     assert_eq!(fake.requests().len(), 2);
     fake.assert_no_unmatched();
+}
+
+/// Test resolver that hands out `addrs` rotated by one position on each lookup,
+/// simulating a multi-IP host whose first record blackholes TLS handshakes.
+struct SequenceResolver {
+    addrs: Vec<SocketAddr>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Resolve for SequenceResolver {
+    fn resolve(&self, _name: Name) -> Resolving {
+        let shift = self.calls.fetch_add(1, Ordering::SeqCst) % self.addrs.len();
+        let mut rotated = self.addrs.clone();
+        rotated.rotate_left(shift);
+        Box::pin(async move { Ok(Box::new(rotated.into_iter()) as Addrs) })
+    }
+}
+
+#[tokio::test]
+async fn production_client_retries_stalled_tls_handshake_onto_next_address() {
+    // Listener 1 accepts TCP and ignores the TLS ClientHello until dropped,
+    // reproducing a blackholed A record that passes TCP SYN/SYN-ACK.
+    let blackhole = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+    let blackhole_hits = Arc::new(AtomicUsize::new(0));
+    let blackhole_counter = Arc::clone(&blackhole_hits);
+    let blackhole_task = tokio::spawn(async move {
+        let mut parked = Vec::new();
+        while let Ok((socket, _)) = blackhole.accept().await {
+            blackhole_counter.fetch_add(1, Ordering::SeqCst);
+            parked.push(socket);
+        }
+    });
+
+    // Listener 2 is a healthy HTTPS upstream.
+    let fake = FakeUpstream::start().await;
+    let get_route = fake
+        .route("flaky.example", "GET", "/short")
+        .reply(Reply::ok().body("recovered-get"));
+    let post_route = fake
+        .route("flaky-post.example", "POST", "/submit")
+        .reply(Reply::ok().body("recovered-post"));
+
+    let resolve_calls = Arc::new(AtomicUsize::new(0));
+    let client = StreamDownloader::production_client_builder(&Config::default())
+        .unwrap()
+        .connect_timeout(Duration::from_millis(250))
+        .dns_resolver(SequenceResolver {
+            addrs: vec![blackhole_addr, fake.addr()],
+            calls: Arc::clone(&resolve_calls),
+        })
+        .tls_cert_verification(false)
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // GET fails on the stalled TLS listener, retries onto the healthy one.
+    let resp = client
+        .get("https://flaky.example/short")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "recovered-get");
+    assert_eq!(get_route.hits(), 1);
+    assert_eq!(blackhole_hits.load(Ordering::SeqCst), 1);
+
+    // Connect-phase timeout happens before any HTTP bytes leave the client, so
+    // a POST with a reusable body also fails over cleanly to the healthy IP.
+    // Use a fresh host so the connection pool does not reuse the GET socket.
+    assert_eq!(resolve_calls.load(Ordering::SeqCst) % 2, 0);
+    let resp = client
+        .post("https://flaky-post.example/submit")
+        .body("payload")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "recovered-post");
+    assert_eq!(post_route.hits(), 1);
+    assert_eq!(post_route.last_request().body_str(), "payload");
+    assert_eq!(blackhole_hits.load(Ordering::SeqCst), 2);
+
+    blackhole_task.abort();
+    fake.assert_no_unmatched();
+}
+
+/// Spawn a plain-HTTP listener that drops the first connection right after
+/// reading the request headers and answers `200 ok` on subsequent connections.
+async fn spawn_drop_first_server() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                if attempt == 1 {
+                    // Close before sending response headers.
+                    drop(socket);
+                    return;
+                }
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (addr, hits, task)
+}
+
+#[tokio::test]
+async fn production_client_retries_post_connect_eof_only_for_idempotent_methods() {
+    let (get_addr, get_hits, get_task) = spawn_drop_first_server().await;
+    let (post_addr, post_hits, post_task) = spawn_drop_first_server().await;
+
+    let client = StreamDownloader::production_client_builder(&Config::default())
+        .unwrap()
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // Idempotent GET retries after the server closes before sending headers.
+    let resp = client
+        .get(format!("http://{get_addr}/retry"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "ok");
+    assert_eq!(get_hits.load(Ordering::SeqCst), 2);
+
+    // Non-idempotent POST must NOT retry once the request was written.
+    let err = client
+        .post(format!("http://{post_addr}/once"))
+        .body("mutating")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(err.is_request(), "{err:?}");
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+    get_task.abort();
+    post_task.abort();
+}
+
+#[tokio::test]
+async fn production_client_does_not_retry_tls_certificate_errors() {
+    // Proxy TCP connections to FakeUpstream (whose self-signed cert fails
+    // verification) while counting accepted connections.
+    let fake = FakeUpstream::start().await;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepts);
+    let upstream_addr = fake.addr();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client_io, _)) = proxy.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut server_io) = tokio::net::TcpStream::connect(upstream_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client_io, &mut server_io).await;
+                }
+            });
+        }
+    });
+
+    let client = StreamDownloader::production_client_builder(&Config::default())
+        .unwrap()
+        .dns_resolver(SequenceResolver {
+            addrs: vec![proxy_addr],
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .tls_cert_verification(true)
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let err = client
+        .get("https://bad-cert.example/")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(err.is_connect(), "{err:?}");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "TLS certificate errors must not be retried"
+    );
+
+    proxy_task.abort();
 }

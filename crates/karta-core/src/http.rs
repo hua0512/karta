@@ -1,3 +1,7 @@
+mod transport;
+
+pub use transport::{RotatingDnsResolver, transport_retry_policy};
+
 use wreq::header::{HeaderMap, HeaderName, HeaderValue, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
 use wreq::redirect::Policy;
 use wreq::{Client, Response, StatusCode};
