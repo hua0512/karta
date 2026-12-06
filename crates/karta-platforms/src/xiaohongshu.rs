@@ -110,13 +110,13 @@ impl XiaohongshuParser {
             .await?;
         http::check_status(&response)?;
         let final_url = response.uri().to_string();
-        drop(response);
 
         // Login and captcha interstitials stash the real note URL and its
         // access token in `redirectPath`; recover them before rejecting access.
         if let Some((note_id, query_params)) = extract_from_redirect_url(&final_url) {
+            drop(response);
             return self
-                .parse_note_with_fallback(&note_id, Some(&query_params))
+                .parse_note_with_fallback(&note_id, Some(&query_params), None)
                 .await;
         }
 
@@ -132,8 +132,21 @@ impl XiaohongshuParser {
             }
             if let Some(caps) = pattern.regex.captures(&final_url) {
                 let note_id = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                // Short links commonly land on `/discovery/item/<id>`; drain the
+                // already-fetched HTML so an explore failure can reuse it instead
+                // of issuing a duplicate discovery request.
+                let prefetched_discovery = if pattern.name == "discovery" {
+                    response.text().await.ok()
+                } else {
+                    drop(response);
+                    None
+                };
                 return self
-                    .parse_note_with_fallback(note_id, query_params.as_deref())
+                    .parse_note_with_fallback(
+                        note_id,
+                        query_params.as_deref(),
+                        prefetched_discovery.as_deref(),
+                    )
                     .await;
             }
         }
@@ -144,17 +157,29 @@ impl XiaohongshuParser {
         )))
     }
 
-    /// Parse note with fallback from explore to discovery mode
+    /// Parse note with fallback from explore to discovery mode.
     async fn parse_note_with_fallback(
         &self,
         note_id: &str,
         query_params: Option<&str>,
+        prefetched_discovery: Option<&str>,
     ) -> Result<ParseResult> {
         // Try explore mode first
         match self.parse_note_explore(note_id, query_params).await {
             Ok(result) => Ok(result),
             Err(e) => {
                 tracing::debug!("Explore mode failed: {}, trying discovery mode", e);
+                if let Some(html) = prefetched_discovery {
+                    match self.parse_initial_state(html, note_id, ParseMode::Discovery) {
+                        Ok(result) => return Ok(result),
+                        Err(parse_err) => {
+                            tracing::debug!(
+                                "Prefetched discovery HTML failed to parse: {}, refetching",
+                                parse_err
+                            );
+                        }
+                    }
+                }
                 // Fallback to discovery mode
                 self.parse_note_discovery(note_id, query_params).await
             }
@@ -231,7 +256,8 @@ impl XiaohongshuParser {
             "explore" | "discovery" => {
                 let note_id = match_result.group(1).unwrap_or("");
                 let query_params = match_result.group(2);
-                self.parse_note_with_fallback(note_id, query_params).await
+                self.parse_note_with_fallback(note_id, query_params, None)
+                    .await
             }
             _ => Err(ParserError::PatternNotMatched(format!(
                 "Unknown pattern: {}",

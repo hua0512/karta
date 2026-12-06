@@ -205,3 +205,48 @@ async fn explore_page_without_note_state_falls_back_to_the_discovery_page() {
         fake.assert_no_unmatched();
     }
 }
+
+#[tokio::test]
+async fn short_link_landing_on_discovery_reuses_prefetched_html_when_explore_fails() {
+    let fake = FakeUpstream::start().await;
+    let discovery_url = format!(
+        "https://www.xiaohongshu.com/discovery/item/{NOTE_ID}?xsec_token=T1&xsec_source=app_share"
+    );
+    let short = fake
+        .route("xhslink.cn", "GET", "/o/AbCd1234")
+        .reply(Reply::redirect(&discovery_url));
+    let discovery = fake
+        .route(
+            "www.xiaohongshu.com",
+            "GET",
+            &format!("/discovery/item/{NOTE_ID}"),
+        )
+        .reply(FIXTURES.html("xiaohongshu/discovery_note.html"));
+    let explore = fake
+        .route("www.xiaohongshu.com", "GET", &format!("/explore/{NOTE_ID}"))
+        .reply(Reply::redirect("https://www.xiaohongshu.com/login"));
+    let login = fake.route("www.xiaohongshu.com", "GET", "/login").reply(
+        Reply::ok()
+            .content_type("text/html")
+            .body("<html>login</html>"),
+    );
+    let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
+
+    let result = engine
+        .parse("看这篇 https://xhslink.cn/o/AbCd1234 存下口令")
+        .await
+        .unwrap()
+        .expect("xhs short link matches");
+
+    assert_eq!(result.platform, Platform::Xiaohongshu);
+    assert_eq!(result.title.as_deref(), Some("山间日出延时"));
+    assert_eq!(short.hits(), 1);
+    assert_eq!(explore.hits(), 1);
+    assert_eq!(login.hits(), 1);
+    assert_eq!(
+        discovery.hits(),
+        1,
+        "discovery page fetched by the short-link redirect must be reused"
+    );
+    fake.assert_no_unmatched();
+}
