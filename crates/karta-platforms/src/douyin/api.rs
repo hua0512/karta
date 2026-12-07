@@ -157,13 +157,80 @@ pub(super) struct LiveResponse {
 #[derive(Debug, Deserialize)]
 pub(super) struct LiveData {
     pub(super) data: Option<Vec<LiveRoom>>,
+    pub(super) user: Option<LiveUser>,
+    pub(super) enter_room_id: Option<String>,
+    pub(super) room_status: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct LiveRoom {
+    pub(super) id_str: Option<String>,
+    pub(super) status: Option<i32>,
     pub(super) title: Option<String>,
     pub(super) cover: Option<UrlList>,
     pub(super) user_count: Option<u64>,
+    pub(super) owner: Option<LiveUser>,
+    pub(super) stats: Option<LiveStats>,
+}
+
+impl LiveRoom {
+    pub(super) fn has_cover(&self) -> bool {
+        self.cover
+            .as_ref()
+            .and_then(|cover| cover.url_list.as_deref())
+            .is_some_and(|urls| urls.iter().any(|url| !url.trim().is_empty()))
+    }
+
+    pub(super) fn merge_missing(&mut self, fallback: Self) {
+        if !self.has_cover() && fallback.has_cover() {
+            self.cover = fallback.cover;
+        }
+        if self
+            .title
+            .as_deref()
+            .is_none_or(|title| title.trim().is_empty())
+        {
+            self.title = fallback.title;
+        }
+        if self.status.is_none() {
+            self.status = fallback.status;
+        }
+        if self.user_count.is_none() {
+            self.user_count = fallback.user_count;
+        }
+        if self.owner.is_none() {
+            self.owner = fallback.owner;
+        }
+        if self.stats.is_none() {
+            self.stats = fallback.stats;
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct LiveUser {
+    pub(super) id_str: Option<String>,
+    pub(super) id: Option<u64>,
+    pub(super) nickname: Option<String>,
+    pub(super) avatar_thumb: Option<UrlList>,
+    pub(super) signature: Option<String>,
+}
+
+impl LiveUser {
+    pub(super) fn uid(&self) -> Option<String> {
+        self.id_str
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.id.map(|id| id.to_string()))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct LiveStats {
+    pub(super) total_user_str: Option<String>,
+    pub(super) user_count_str: Option<String>,
 }
 
 // --- Live stream type 2 response (webcast.amemv.com) ---

@@ -1,7 +1,9 @@
 use karta_core::Platform;
 use karta_core::data::{AudioContent, Author, Content, ImageContent, ParseResult, VideoContent};
 
-use super::api::{ApiMusic, AwemeDetail, LiveRoom, PlayAddr, SlideDetail, VideoAuthor, VideoItem};
+use super::api::{
+    ApiMusic, AwemeDetail, LiveRoom, LiveUser, PlayAddr, SlideDetail, VideoAuthor, VideoItem,
+};
 use super::article::build_article_result;
 use super::caption::{complete_desc, split_desc};
 
@@ -133,10 +135,75 @@ pub(super) fn build_slide_result(detail: &SlideDetail) -> ParseResult {
     )
 }
 
+fn live_author(owner: Option<&LiveUser>, fallback: Option<&LiveUser>) -> Option<Author> {
+    let nickname = [owner, fallback]
+        .into_iter()
+        .flatten()
+        .filter_map(|user| user.nickname.as_deref())
+        .map(str::trim)
+        .find(|name| !name.is_empty())?;
+
+    let mut author = Author::new(nickname);
+    if let Some(uid) = [owner, fallback]
+        .into_iter()
+        .flatten()
+        .find_map(LiveUser::uid)
+    {
+        author = author.with_uid(uid);
+    }
+    let avatars = collect_url_slices(&[
+        owner
+            .and_then(|user| user.avatar_thumb.as_ref())
+            .and_then(|thumb| thumb.url_list.as_deref()),
+        fallback
+            .and_then(|user| user.avatar_thumb.as_ref())
+            .and_then(|thumb| thumb.url_list.as_deref()),
+    ]);
+    author = author.with_avatar_candidates(avatars);
+    if let Some(signature) = [owner, fallback]
+        .into_iter()
+        .flatten()
+        .filter_map(|user| user.signature.as_deref())
+        .map(str::trim)
+        .find(|sig| !sig.is_empty())
+    {
+        author = author.with_description(signature);
+    }
+    Some(author)
+}
+
+fn live_status_label(
+    room_status: Option<i32>,
+    enter_room_status: Option<i32>,
+) -> Option<&'static str> {
+    match room_status {
+        Some(2) => Some("直播中"),
+        Some(4) => Some("未开播"),
+        _ => match enter_room_status {
+            Some(0) => Some("直播中"),
+            Some(2) => Some("未开播"),
+            _ => None,
+        },
+    }
+}
+
 /// Builds a [`ParseResult`] from either live response shape.
-pub(super) fn build_live_result(room: &LiveRoom) -> ParseResult {
-    let mut result =
-        ParseResult::new(Platform::Douyin).with_title(room.title.as_deref().unwrap_or("抖音直播"));
+pub(super) fn build_live_result(
+    room: &LiveRoom,
+    fallback_user: Option<&LiveUser>,
+    enter_room_status: Option<i32>,
+) -> ParseResult {
+    let title = room
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("抖音直播");
+    let mut result = ParseResult::new(Platform::Douyin).with_title(title);
+
+    if let Some(author) = live_author(room.owner.as_ref(), fallback_user) {
+        result = result.with_author(author);
+    }
 
     let cover_urls = collect_urls(
         room.cover
@@ -149,9 +216,35 @@ pub(super) fn build_live_result(room: &LiveRoom) -> ParseResult {
         ));
     }
 
-    if let Some(count) = room.user_count {
-        result.add_extra("在线观看", format!("{count}人"));
+    let status = live_status_label(room.status, enter_room_status);
+    let is_offline = status == Some("未开播");
+    if let Some(status) = status {
+        result.add_extra("status", status);
     }
+
+    if let Some(count) = room.user_count.filter(|&count| count > 0 || !is_offline) {
+        result.add_extra("在线观看", format!("{count}人"));
+    } else if !is_offline
+        && let Some(viewers) = room
+            .stats
+            .as_ref()
+            .and_then(|stats| stats.user_count_str.as_deref())
+            .map(str::trim)
+            .filter(|val| !val.is_empty() && *val != "0")
+    {
+        result.add_extra("在线观看", format!("{viewers}人"));
+    }
+
+    if let Some(total) = room
+        .stats
+        .as_ref()
+        .and_then(|stats| stats.total_user_str.as_deref())
+        .map(str::trim)
+        .filter(|val| !val.is_empty() && *val != "0")
+    {
+        result.add_extra("累计观看", total);
+    }
+
     result.add_extra("类型", "直播");
 
     result

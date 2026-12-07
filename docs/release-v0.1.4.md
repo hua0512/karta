@@ -11,6 +11,7 @@ Reliability release adding client-wide HTTP transport retry, multi-IP DNS failov
 - **Multi-CDN Media Fallback & Resilient Forward Delivery**
   - **Multi-CDN Candidate Failover**: Preserved full `url_list` / mirror candidate lists for images, video covers, avatars, and audio across Douyin (live rooms, posts, slides, and articles) and Kuaishou. `StreamDownloader` prioritizes distinct `(host, port)` endpoints before repeating hosts and skips endpoints that already failed TCP/TLS connection establishment within the same download attempt.
   - **No Dead Image URLs in Merged Forwards**: When `download_media` is enabled in image card mode, images whose downloads failed across all candidates are omitted from follow-up media bundles instead of passing unreachable remote URLs to OneBot/NapCat (which previously triggered secondary connect timeouts, `retcode=1200`, and dropped entire forward chunks).
+  - **Douyin Live Room Metadata & Offline Cover Recovery**: Parsed live streamer profile (`data.user` / `room.owner` nickname, UID, bio, multi-CDN avatar), live status (`直播中` / `未开播`), and viewer stats (`在线观看` / `累计观看`), and added best-effort `reflow/info` enrichment when `web/enter` omits cover images on offline rooms.
 - **Xiaohongshu Short-Link Optimization**
   - Reuses the `/discovery/item/<id>` HTML already fetched while following `xhslink` redirects when explore mode falls back to discovery mode, avoiding a redundant round-trip.
 

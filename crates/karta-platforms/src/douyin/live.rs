@@ -3,7 +3,7 @@ use karta_core::error::{ParserError, Result};
 use karta_core::http;
 
 use super::DouyinParser;
-use super::api::{LiveReflowResponse, LiveResponse};
+use super::api::{LiveReflowResponse, LiveResponse, LiveRoom};
 use super::result::build_live_result;
 use super::token::gen_verify_fp;
 
@@ -32,12 +32,44 @@ impl DouyinParser {
             .await
             .map_err(|e| ParserError::Parse(format!("Failed to parse live response: {}", e)))?;
 
-        let room = data
+        let live_data = data
             .data
-            .and_then(|d| d.data.and_then(|v| v.into_iter().next()))
+            .ok_or_else(|| ParserError::ContentNotFound("Live room data not found".into()))?;
+        let enter_room_status = live_data.room_status;
+        let fallback_user = live_data.user;
+        let enter_room_id = live_data.enter_room_id;
+        let mut room = live_data
+            .data
+            .and_then(|v| v.into_iter().next())
             .ok_or_else(|| ParserError::ContentNotFound("Live room data not found".into()))?;
 
-        Ok(build_live_result(&room))
+        // Offline rooms from `web/enter/` omit `cover`, `owner`, and `stats`,
+        // while the reflow endpoint still returns them for the numeric room ID.
+        if !room.has_cover()
+            && let Some(reflow_id) = room
+                .id_str
+                .as_deref()
+                .or(enter_room_id.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        {
+            match self.fetch_live_reflow_room(reflow_id, "").await {
+                Ok(reflow_room) => room.merge_missing(reflow_room),
+                Err(err) => {
+                    tracing::debug!(
+                        room_id = reflow_id,
+                        error = %err,
+                        "Douyin live reflow enrichment failed; keeping enter response"
+                    );
+                }
+            }
+        }
+
+        Ok(build_live_result(
+            &room,
+            fallback_user.as_ref(),
+            enter_room_status,
+        ))
     }
 
     /// Live stream type 2 — webcast.amemv.com reflow API.
@@ -49,6 +81,11 @@ impl DouyinParser {
         room_id: &str,
         ttwid: &str,
     ) -> Result<ParseResult> {
+        let room = self.fetch_live_reflow_room(room_id, ttwid).await?;
+        Ok(build_live_result(&room, None, None))
+    }
+
+    async fn fetch_live_reflow_room(&self, room_id: &str, ttwid: &str) -> Result<LiveRoom> {
         let verify_fp = gen_verify_fp();
         let url = format!(
             "{}?{}&room_id={}&verifyFp={}&msToken={}",
@@ -62,11 +99,9 @@ impl DouyinParser {
             ParserError::Parse(format!("Failed to parse live reflow response: {}", e))
         })?;
 
-        let room = data.data.and_then(|d| d.room).ok_or_else(|| {
-            ParserError::ContentNotFound("Live reflow room data not found".into())
-        })?;
-
-        Ok(build_live_result(&room))
+        data.data
+            .and_then(|d| d.room)
+            .ok_or_else(|| ParserError::ContentNotFound("Live reflow room data not found".into()))
     }
 }
 

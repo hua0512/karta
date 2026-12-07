@@ -323,6 +323,159 @@ async fn webcast_links_use_the_reflow_api_with_the_short_link_ttwid() {
 }
 
 #[tokio::test]
+async fn offline_live_enter_enriches_cover_owner_and_stats_from_reflow() {
+    let douyin = Douyin::anonymous().await;
+    let enter = douyin
+        .fake
+        .route(
+            "live.douyin.com",
+            "GET",
+            "/webcast/room/web/enter/?web_rid=8341471447&room_id_str=8341471447&a_bogus",
+        )
+        .reply(Reply::ok().json(&json!({
+            "data": {
+                "data": [{
+                    "id_str": "7716530660177152787",
+                    "status": 4,
+                    "title": "任天堂MV上线 巡演三周年快乐"
+                }],
+                "enter_room_id": "7716530660177152787",
+                "room_status": 2,
+                "user": {
+                    "id_str": "85089670734",
+                    "nickname": "GEM鄧紫棋",
+                    "avatar_thumb": {
+                        "url_list": [
+                            "https://p3.douyinpic.com/avatar.jpeg",
+                            "https://p26.douyinpic.com/avatar.jpeg"
+                        ]
+                    }
+                }
+            }
+        })));
+    let reflow = douyin
+        .fake
+        .route(
+            "webcast.amemv.com",
+            "GET",
+            "/webcast/room/reflow/info/?room_id=7716530660177152787&app_id=1128",
+        )
+        .reply(Reply::ok().json(&json!({
+            "data": {
+                "room": {
+                    "id_str": "7716530660177152787",
+                    "status": 4,
+                    "title": "任天堂MV上线 巡演三周年快乐",
+                    "user_count": 0,
+                    "cover": {
+                        "url_list": [
+                            "https://p11-webcast-sign.douyinpic.com/live_cover.image",
+                            "https://p3-webcast-sign.douyinpic.com/live_cover.image"
+                        ]
+                    },
+                    "owner": {
+                        "id": 85089670734_u64,
+                        "nickname": "GEM鄧紫棋",
+                        "signature": "新专辑先行曲",
+                        "avatar_thumb": {
+                            "url_list": [
+                                "https://p11.douyinpic.com/avatar.jpeg",
+                                "https://p3.douyinpic.com/avatar.jpeg"
+                            ]
+                        }
+                    },
+                    "stats": {
+                        "total_user_str": "10万+",
+                        "user_count_str": "0"
+                    }
+                }
+            }
+        })));
+
+    let result = douyin.parse("https://live.douyin.com/8341471447").await;
+
+    assert_eq!(result.title.as_deref(), Some("任天堂MV上线 巡演三周年快乐"));
+    assert_eq!(extra(&result, "status"), Some("未开播"));
+    assert_eq!(extra(&result, "在线观看"), None);
+    assert_eq!(extra(&result, "累计观看"), Some("10万+"));
+    assert_eq!(extra(&result, "类型"), Some("直播"));
+    let author = result.author.as_ref().expect("live author");
+    assert_eq!(author.name, "GEM鄧紫棋");
+    assert_eq!(author.uid.as_deref(), Some("85089670734"));
+    assert_eq!(author.description.as_deref(), Some("新专辑先行曲"));
+    assert_eq!(
+        author.avatar_url_candidates(),
+        [
+            "https://p11.douyinpic.com/avatar.jpeg",
+            "https://p3.douyinpic.com/avatar.jpeg",
+            "https://p26.douyinpic.com/avatar.jpeg",
+        ]
+    );
+    let [Content::Image(cover)] = result.contents.as_slice() else {
+        panic!("expected reflow cover: {:?}", result.contents);
+    };
+    assert_eq!(
+        cover.url_candidates(),
+        [
+            "https://p11-webcast-sign.douyinpic.com/live_cover.image",
+            "https://p3-webcast-sign.douyinpic.com/live_cover.image",
+        ]
+    );
+    assert_eq!((enter.hits(), reflow.hits()), (1, 1));
+    douyin.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn offline_live_enter_survives_reflow_enrichment_failure() {
+    let douyin = Douyin::anonymous().await;
+    douyin
+        .fake
+        .route(
+            "live.douyin.com",
+            "GET",
+            "/webcast/room/web/enter/?web_rid=8341471447&room_id_str=8341471447&a_bogus",
+        )
+        .reply(Reply::ok().json(&json!({
+            "data": {
+                "data": [{
+                    "id_str": "7716530660177152787",
+                    "status": 4,
+                    "title": "已下播直播间"
+                }],
+                "room_status": 2,
+                "user": {
+                    "id_str": "85089670734",
+                    "nickname": "GEM鄧紫棋",
+                    "avatar_thumb": {
+                        "url_list": ["https://p3.douyinpic.com/avatar.jpeg"]
+                    }
+                }
+            }
+        })));
+    let reflow = douyin
+        .fake
+        .route(
+            "webcast.amemv.com",
+            "GET",
+            "/webcast/room/reflow/info/?room_id=7716530660177152787&app_id=1128",
+        )
+        .reply(Reply::status(500));
+
+    let result = douyin.parse("https://live.douyin.com/8341471447").await;
+
+    assert_eq!(result.title.as_deref(), Some("已下播直播间"));
+    assert_eq!(extra(&result, "status"), Some("未开播"));
+    assert_eq!(extra(&result, "类型"), Some("直播"));
+    assert_eq!(
+        result.author.as_ref().map(|a| a.name.as_str()),
+        Some("GEM鄧紫棋")
+    );
+    assert!(result.contents.is_empty());
+    assert_eq!(reflow.hits(), 1);
+    douyin.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
 async fn slides_use_the_slides_api() {
     for input in [
         "https://www.douyin.com/share/slides/7500000000000000001",
