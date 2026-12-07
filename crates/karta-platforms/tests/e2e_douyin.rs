@@ -213,7 +213,13 @@ async fn cookie_signs_the_detail_request() {
 fn live_room(title: &str, user_count: u64) -> Value {
     json!({
         "title": title,
-        "cover": { "url_list": ["https://p3-webcast.douyinpic.com/live_cover.jpeg"] },
+        "cover": {
+            "url_list": [
+                "https://p3-webcast.douyinpic.com/live_cover.jpeg",
+                "https://p11-webcast.douyinpic.com/live_cover.jpeg",
+                "https://p3-webcast.douyinpic.com/live_cover.jpeg"
+            ]
+        },
         "user_count": user_count,
     })
 }
@@ -229,6 +235,10 @@ fn assert_live(result: &ParseResult, title: &str, viewers: &str) {
     assert_eq!(
         cover.url.as_deref(),
         Some("https://p3-webcast.douyinpic.com/live_cover.jpeg")
+    );
+    assert_eq!(
+        cover.backup_urls,
+        ["https://p11-webcast.douyinpic.com/live_cover.jpeg"]
     );
 }
 

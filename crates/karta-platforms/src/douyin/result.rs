@@ -1,7 +1,7 @@
 use karta_core::Platform;
 use karta_core::data::{AudioContent, Author, Content, ImageContent, ParseResult, VideoContent};
 
-use super::api::{ApiMusic, AwemeDetail, LiveRoom, PlayAddr, SlideDetail, VideoItem};
+use super::api::{ApiMusic, AwemeDetail, LiveRoom, PlayAddr, SlideDetail, VideoAuthor, VideoItem};
 use super::article::build_article_result;
 use super::caption::{complete_desc, split_desc};
 
@@ -14,14 +14,12 @@ pub(super) fn aweme_author(item: &AwemeDetail) -> Author {
             if let Some(uid) = author.uid.as_deref().filter(|uid| !uid.is_empty()) {
                 result = result.with_uid(uid);
             }
-            if let Some(avatar) = author
-                .avatar_thumb
-                .as_ref()
-                .and_then(|thumb| thumb.url_list.as_ref())
-                .and_then(|urls| urls.first())
-            {
-                result = result.with_avatar(avatar);
-            }
+            result = result.with_avatar_candidates(collect_urls(
+                author
+                    .avatar_thumb
+                    .as_ref()
+                    .and_then(|thumb| thumb.url_list.as_deref()),
+            ));
             if let Some(signature) = author
                 .signature
                 .as_deref()
@@ -95,24 +93,20 @@ pub(super) fn build_aweme_result(item: &AwemeDetail) -> ParseResult {
     result
 }
 
+fn video_author(author: Option<&VideoAuthor>) -> Author {
+    let nickname = author
+        .and_then(|author| author.nickname.as_deref())
+        .unwrap_or("抖音用户");
+    let avatars = collect_urls(
+        author
+            .and_then(|author| author.avatar_thumb.as_ref())
+            .and_then(|thumb| thumb.url_list.as_deref()),
+    );
+    Author::new(nickname).with_avatar_candidates(avatars)
+}
+
 /// Builds a [`ParseResult`] from fallback `_ROUTER_DATA` video data.
 pub(super) fn build_router_item_result(item: &VideoItem) -> ParseResult {
-    let mut author = Author::new(
-        item.author
-            .as_ref()
-            .and_then(|author| author.nickname.as_deref())
-            .unwrap_or("抖音用户"),
-    );
-    if let Some(avatar) = item
-        .author
-        .as_ref()
-        .and_then(|author| author.avatar_thumb.as_ref())
-        .and_then(|thumb| thumb.url_list.as_ref())
-        .and_then(|urls| urls.first())
-    {
-        author = author.with_avatar(avatar);
-    }
-
     assemble_post_result(
         &complete_desc(
             item.desc.as_deref(),
@@ -120,30 +114,13 @@ pub(super) fn build_router_item_result(item: &VideoItem) -> ParseResult {
             item.caption.as_deref(),
         ),
         item.create_time,
-        author,
+        video_author(item.author.as_ref()),
         build_router_item_contents(item),
     )
 }
 
 /// Builds a [`ParseResult`] from the fallback slides API.
 pub(super) fn build_slide_result(detail: &SlideDetail) -> ParseResult {
-    let mut author = Author::new(
-        detail
-            .author
-            .as_ref()
-            .and_then(|author| author.nickname.as_deref())
-            .unwrap_or("抖音用户"),
-    );
-    if let Some(avatar) = detail
-        .author
-        .as_ref()
-        .and_then(|author| author.avatar_thumb.as_ref())
-        .and_then(|thumb| thumb.url_list.as_ref())
-        .and_then(|urls| urls.first())
-    {
-        author = author.with_avatar(avatar);
-    }
-
     assemble_post_result(
         &complete_desc(
             detail.desc.as_deref(),
@@ -151,7 +128,7 @@ pub(super) fn build_slide_result(detail: &SlideDetail) -> ParseResult {
             detail.caption.as_deref(),
         ),
         detail.create_time,
-        author,
+        video_author(detail.author.as_ref()),
         build_slide_contents(detail),
     )
 }
@@ -161,13 +138,15 @@ pub(super) fn build_live_result(room: &LiveRoom) -> ParseResult {
     let mut result =
         ParseResult::new(Platform::Douyin).with_title(room.title.as_deref().unwrap_or("抖音直播"));
 
-    if let Some(cover_url) = room
-        .cover
-        .as_ref()
-        .and_then(|cover| cover.url_list.as_ref())
-        .and_then(|urls| urls.first())
-    {
-        result.add_content(Content::Image(ImageContent::new().with_url(cover_url)));
+    let cover_urls = collect_urls(
+        room.cover
+            .as_ref()
+            .and_then(|cover| cover.url_list.as_deref()),
+    );
+    if !cover_urls.is_empty() {
+        result.add_content(Content::Image(
+            ImageContent::new().with_url_candidates(cover_urls),
+        ));
     }
 
     if let Some(count) = room.user_count {
@@ -215,51 +194,78 @@ fn assemble_post_result(
     result
 }
 
+fn push_unique_url(dest: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !dest.iter().any(|existing| existing == trimmed) {
+        dest.push(trimmed.to_owned());
+    }
+}
+
+fn collect_urls(urls: Option<&[String]>) -> Vec<String> {
+    collect_url_slices(&[urls])
+}
+
+fn collect_url_slices(lists: &[Option<&[String]>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in lists.iter().flatten().copied().flatten() {
+        push_unique_url(&mut out, url);
+    }
+    out
+}
+
 fn build_aweme_image_contents(item: &AwemeDetail) -> Vec<Content> {
-    let bgm_url = item.music.as_ref().and_then(aweme_music_url);
+    let bgm_urls = item
+        .music
+        .as_ref()
+        .map(aweme_music_urls)
+        .unwrap_or_default();
 
     let mut contents = Vec::new();
     if let Some(images) = &item.images {
         for image in images {
             let live_photo = !matches!(image.clip_type, None | Some(2));
             let image_video = live_photo.then_some(image.video.as_ref()).flatten();
-            if let Some((image_video, video_url)) = image_video.and_then(|video| {
-                video
-                    .play_addr_h264
-                    .as_ref()
-                    .and_then(play_address_url)
-                    .or_else(|| video.play_addr.as_ref().and_then(play_address_url))
-                    .map(|url| (video, url))
+            if let Some((image_video, video_urls)) = image_video.and_then(|video| {
+                let urls = [video.play_addr_h264.as_ref(), video.play_addr.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(play_address_urls)
+                    .find(|urls| !urls.is_empty())?;
+                Some((video, urls))
             }) {
-                let cover = image_video
-                    .cover_original_scale
-                    .as_ref()
-                    .or(image_video.cover.as_ref())
-                    .and_then(|cover| cover.url_list.as_ref())
-                    .and_then(|urls| urls.first())
-                    .or_else(|| image.url_list.as_ref().and_then(|urls| urls.first()));
-                let mut video = VideoContent::new().with_url(&video_url);
-                if let Some(cover) = cover {
-                    video = video.with_cover(cover);
-                }
+                let covers = collect_url_slices(&[
+                    image_video
+                        .cover_original_scale
+                        .as_ref()
+                        .and_then(|cover| cover.url_list.as_deref()),
+                    image_video
+                        .cover
+                        .as_ref()
+                        .and_then(|cover| cover.url_list.as_deref()),
+                    image.url_list.as_deref(),
+                ]);
+                let mut video = VideoContent::new()
+                    .with_url_candidates(video_urls)
+                    .with_cover_candidates(covers);
                 if let Some(duration) = image_video.duration {
                     video = video.with_duration((duration / 1000).max(0) as u64);
                 }
-                if let Some(bgm_url) = bgm_url.as_deref() {
-                    video.audio_url = Some(bgm_url.to_owned());
+                if let Some(bgm_url) = bgm_urls.first() {
+                    video.audio_url = Some(bgm_url.clone());
                 }
                 contents.push(Content::Video(video));
-            } else if let Some(url) = image
-                .url_list
-                .as_ref()
-                .and_then(|urls| urls.iter().find(|url| !url.trim().is_empty()))
-            {
-                contents.push(Content::Image(ImageContent::new().with_url(url)));
+            } else {
+                let urls = collect_urls(image.url_list.as_deref());
+                if !urls.is_empty() {
+                    contents.push(Content::Image(
+                        ImageContent::new().with_url_candidates(urls),
+                    ));
+                }
             }
         }
     }
 
-    if let Some(bgm_url) = bgm_url.as_deref()
+    if !bgm_urls.is_empty()
         && let Some(music) = item.music.as_ref()
     {
         let title = music
@@ -274,7 +280,9 @@ fn build_aweme_image_contents(item: &AwemeDetail) -> Vec<Content> {
             .and_then(|sound| sound.author.as_deref())
             .or(music.author.as_deref());
 
-        let mut audio = AudioContent::new().with_url(bgm_url).with_title(title);
+        let mut audio = AudioContent::new()
+            .with_url_candidates(bgm_urls)
+            .with_title(title);
         if let Some(artist) = artist {
             audio = audio.with_artist(artist);
         }
@@ -287,70 +295,97 @@ fn build_aweme_image_contents(item: &AwemeDetail) -> Vec<Content> {
     contents
 }
 
-/// Select a playable non-original soundtrack URL from the current API shape.
-/// Douyin sometimes leaves `play_url.uri` empty and stores the signed URL in
-/// the JSON-encoded `extra.original_song_url` field instead.
-fn aweme_music_url(music: &ApiMusic) -> Option<String> {
+/// Select playable non-original soundtrack URL candidates from the current API
+/// shape. Douyin sometimes leaves `play_url.uri` empty and stores the signed
+/// URL in the JSON-encoded `extra.original_song_url` field instead.
+fn aweme_music_urls(music: &ApiMusic) -> Vec<String> {
     if music.is_original_sound.unwrap_or(false) {
-        return None;
+        return Vec::new();
     }
 
-    let direct = music.play_url.as_ref().and_then(|play| {
-        play.url_list
-            .as_ref()
-            .and_then(|urls| urls.iter().find(|url| !url.trim().is_empty()))
-            .or_else(|| play.uri.as_ref().filter(|uri| !uri.trim().is_empty()))
-    });
-    direct
-        .cloned()
-        .or_else(|| {
-            let extra = music.extra.as_deref()?;
-            serde_json::from_str::<serde_json::Value>(extra)
-                .ok()?
-                .get("original_song_url")?
-                .as_str()
-                .map(str::to_owned)
-        })
-        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+    fn push_http(urls: &mut Vec<String>, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            push_unique_url(urls, trimmed);
+        }
+    }
+
+    let mut urls = Vec::new();
+    if let Some(play) = music.play_url.as_ref() {
+        if let Some(list) = play.url_list.as_ref() {
+            for url in list {
+                push_http(&mut urls, url);
+            }
+        }
+        if let Some(uri) = play.uri.as_deref() {
+            push_http(&mut urls, uri);
+        }
+    }
+
+    if urls.is_empty()
+        && let Some(extra) = music.extra.as_deref()
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(extra)
+        && let Some(url) = parsed.get("original_song_url").and_then(|v| v.as_str())
+    {
+        push_http(&mut urls, url);
+    }
+
+    urls
 }
 
-fn play_address_url(play: &PlayAddr) -> Option<String> {
+fn play_address_urls(play: &PlayAddr) -> Vec<String> {
+    let mut urls = Vec::new();
     if let Some(uri) = play
         .uri
         .as_deref()
         .map(str::trim)
         .filter(|uri| !uri.is_empty())
     {
-        return Some(cdn_play_url(uri, DEFAULT_PLAY_RATIO));
+        urls.push(cdn_play_url(uri, DEFAULT_PLAY_RATIO));
     }
-    play.url_list.as_ref()?.iter().find_map(|value| {
-        let value = value.trim();
-        let url = url::Url::parse(value).ok()?;
-        (matches!(url.scheme(), "http" | "https") && url.has_host()).then(|| value.to_owned())
-    })
+    if let Some(list) = play.url_list.as_deref() {
+        for value in list {
+            let value = value.trim();
+            if let Ok(url) = url::Url::parse(value)
+                && matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+            {
+                push_unique_url(&mut urls, value);
+            }
+        }
+    }
+    urls
 }
 
 fn build_aweme_video_contents(item: &AwemeDetail) -> Vec<Content> {
     let mut contents = Vec::new();
-    if let Some(video) = &item.video
-        && let Some(video_url) = video.play_addr.as_ref().and_then(play_address_url)
-    {
-        let cover = video
-            .cover_original_scale
+    if let Some(video) = &item.video {
+        let video_urls = video
+            .play_addr
             .as_ref()
-            .or(video.cover.as_ref())
-            .and_then(|cover| cover.url_list.as_ref())
-            .and_then(|urls| urls.first());
-        let duration = video.duration.map(|duration| (duration / 1000) as u64);
+            .map(play_address_urls)
+            .unwrap_or_default();
+        if !video_urls.is_empty() {
+            let covers = collect_url_slices(&[
+                video
+                    .cover_original_scale
+                    .as_ref()
+                    .and_then(|cover| cover.url_list.as_deref()),
+                video
+                    .cover
+                    .as_ref()
+                    .and_then(|cover| cover.url_list.as_deref()),
+            ]);
+            let duration = video.duration.map(|duration| (duration / 1000) as u64);
 
-        let mut video = VideoContent::new().with_url(&video_url);
-        if let Some(cover) = cover {
-            video = video.with_cover(cover);
+            let mut video = VideoContent::new()
+                .with_url_candidates(video_urls)
+                .with_cover_candidates(covers);
+            if let Some(duration) = duration {
+                video = video.with_duration(duration);
+            }
+            contents.push(Content::Video(video));
         }
-        if let Some(duration) = duration {
-            video = video.with_duration(duration);
-        }
-        contents.push(Content::Video(video));
     }
     contents
 }
@@ -359,43 +394,42 @@ fn build_router_item_contents(item: &VideoItem) -> Vec<Content> {
     let mut contents = Vec::new();
 
     if let Some(images) = &item.images {
-        contents.extend(
-            images
-                .iter()
-                .filter_map(|image| image.url_list.as_ref().and_then(|urls| urls.first()))
-                .map(|url| Content::Image(ImageContent::new().with_url(url))),
-        );
+        contents.extend(images.iter().filter_map(|image| {
+            let urls = collect_urls(image.url_list.as_deref());
+            (!urls.is_empty())
+                .then(|| Content::Image(ImageContent::new().with_url_candidates(urls)))
+        }));
     }
 
     if contents.is_empty()
-        && let Some(video_url) = item
-            .video
-            .as_ref()
-            .and_then(|video| video.play_addr.as_ref())
-            .and_then(|play| play.url_list.as_ref())
-            .and_then(|urls| urls.first())
+        && let Some(video_info) = item.video.as_ref()
     {
-        let video_url = video_url.replace("playwm", "play");
-        let cover_url = item
-            .video
-            .as_ref()
-            .and_then(|video| video.cover.as_ref())
-            .and_then(|cover| cover.url_list.as_ref())
-            .and_then(|urls| urls.first());
-        let duration = item
-            .video
-            .as_ref()
-            .and_then(|video| video.duration)
-            .map(|duration| (duration / 1000) as u64);
+        let mut video_urls = Vec::new();
+        for url in collect_urls(
+            video_info
+                .play_addr
+                .as_ref()
+                .and_then(|play| play.url_list.as_deref()),
+        ) {
+            push_unique_url(&mut video_urls, &url.replace("playwm", "play"));
+        }
+        if !video_urls.is_empty() {
+            let cover_urls = collect_urls(
+                video_info
+                    .cover
+                    .as_ref()
+                    .and_then(|cover| cover.url_list.as_deref()),
+            );
+            let duration = video_info.duration.map(|duration| (duration / 1000) as u64);
 
-        let mut video = VideoContent::new().with_url(video_url);
-        if let Some(cover) = cover_url {
-            video = video.with_cover(cover);
+            let mut video = VideoContent::new()
+                .with_url_candidates(video_urls)
+                .with_cover_candidates(cover_urls);
+            if let Some(duration) = duration {
+                video = video.with_duration(duration);
+            }
+            contents.push(Content::Video(video));
         }
-        if let Some(duration) = duration {
-            video = video.with_duration(duration);
-        }
-        contents.push(Content::Video(video));
     }
 
     contents
@@ -406,24 +440,23 @@ fn build_slide_contents(detail: &SlideDetail) -> Vec<Content> {
 
     if let Some(images) = &detail.images {
         for slide in images {
-            if let Some(video) = &slide.video
-                && let Some(play_url) = video
-                    .play_addr
+            let play_urls = collect_urls(
+                slide
+                    .video
                     .as_ref()
-                    .and_then(|play| play.url_list.as_ref())
-                    .and_then(|urls| urls.first())
-            {
-                let cover_url = slide.url_list.as_ref().and_then(|urls| urls.first());
-                let mut video = VideoContent::new().with_url(play_url);
-                if let Some(cover) = cover_url {
-                    video = video.with_cover(cover);
-                }
+                    .and_then(|video| video.play_addr.as_ref())
+                    .and_then(|play| play.url_list.as_deref()),
+            );
+            let image_urls = collect_urls(slide.url_list.as_deref());
+            if !play_urls.is_empty() {
+                let video = VideoContent::new()
+                    .with_url_candidates(play_urls)
+                    .with_cover_candidates(image_urls);
                 contents.push(Content::Video(video));
-                continue;
-            }
-
-            if let Some(url) = slide.url_list.as_ref().and_then(|urls| urls.first()) {
-                contents.push(Content::Image(ImageContent::new().with_url(url)));
+            } else if !image_urls.is_empty() {
+                contents.push(Content::Image(
+                    ImageContent::new().with_url_candidates(image_urls),
+                ));
             }
         }
     }
@@ -508,5 +541,102 @@ mod tests {
         assert_eq!(audio.title.as_deref(), Some("BGM"));
         assert_eq!(audio.artist.as_deref(), Some("歌手"));
         assert_eq!(audio.duration, Some(60));
+    }
+
+    #[test]
+    fn aweme_preserves_backup_urls_for_avatar_images_covers_and_audio() {
+        let json = r#"{
+            "aweme_detail": {
+                "aweme_type": 0,
+                "desc": "多 CDN 候选",
+                "author": {
+                    "nickname": "作者",
+                    "avatar_thumb": {"url_list": ["https://p3.douyinpic.com/av.jpg", "https://p11.douyinpic.com/av.jpg"]}
+                },
+                "images": [
+                    {
+                        "clip_type": 2,
+                        "url_list": [
+                            "https://p3.douyinpic.com/img1.webp",
+                            "https://p11.douyinpic.com/img1.webp",
+                            "https://p3.douyinpic.com/img1.webp"
+                        ]
+                    },
+                    {
+                        "clip_type": 4,
+                        "url_list": ["https://p6.douyinpic.com/fallback-cover.jpg"],
+                        "video": {
+                            "play_addr": {
+                                "uri": "live-photo-uri",
+                                "url_list": ["https://v26.douyinvod.com/lp.mp4"]
+                            },
+                            "cover_original_scale": {
+                                "url_list": ["https://p3.douyinpic.com/orig.jpg", "https://p11.douyinpic.com/orig.jpg"]
+                            },
+                            "cover": {
+                                "url_list": ["https://p9.douyinpic.com/cover.jpg"]
+                            }
+                        }
+                    }
+                ],
+                "music": {
+                    "title": "BGM",
+                    "is_original_sound": false,
+                    "play_url": {
+                        "url_list": [
+                            "https://sf3.douyinstatic.com/bgm.mp3",
+                            "https://sf11.douyinstatic.com/bgm.mp3"
+                        ]
+                    }
+                }
+            }
+        }"#;
+        let data: ApiResponse = serde_json::from_str(json).unwrap();
+        let result = build_aweme_result(&data.aweme_detail.unwrap());
+
+        let author = result.author.as_ref().unwrap();
+        assert_eq!(
+            author.avatar_url_candidates(),
+            [
+                "https://p3.douyinpic.com/av.jpg",
+                "https://p11.douyinpic.com/av.jpg",
+            ]
+        );
+
+        let Content::Image(img) = &result.contents[0] else {
+            panic!("expected static image");
+        };
+        assert_eq!(
+            img.url_candidates(),
+            [
+                "https://p3.douyinpic.com/img1.webp",
+                "https://p11.douyinpic.com/img1.webp",
+            ]
+        );
+
+        let Content::Video(video) = &result.contents[1] else {
+            panic!("expected live photo video");
+        };
+        assert_eq!(video.backup_urls, ["https://v26.douyinvod.com/lp.mp4"]);
+        assert_eq!(
+            video.cover_url_candidates(),
+            [
+                "https://p3.douyinpic.com/orig.jpg",
+                "https://p11.douyinpic.com/orig.jpg",
+                "https://p9.douyinpic.com/cover.jpg",
+                "https://p6.douyinpic.com/fallback-cover.jpg",
+            ]
+        );
+
+        let Content::Audio(audio) = &result.contents[2] else {
+            panic!("expected bgm audio");
+        };
+        assert_eq!(
+            audio.url_candidates(),
+            [
+                "https://sf3.douyinstatic.com/bgm.mp3",
+                "https://sf11.douyinstatic.com/bgm.mp3",
+            ]
+        );
     }
 }

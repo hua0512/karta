@@ -411,3 +411,42 @@ async fn partial_206_responses_validate_completeness_and_fall_back() {
     );
     fake.assert_no_unmatched();
 }
+
+#[tokio::test]
+async fn text_render_falls_back_to_backup_image_and_audio_urls() {
+    let fake = FakeUpstream::start().await;
+    let img_backup = fake
+        .route("p11.douyinpic.com", "GET", "/cover.jpg")
+        .reply(Reply::ok().body("backup-image"));
+    let audio_backup = fake
+        .route("sf11.douyinstatic.com", "GET", "/bgm.mp3")
+        .reply(Reply::ok().body("backup-audio"));
+    let app = text_app(json!({ "append_url": false }));
+    let result = ParseResult::new(Platform::Douyin)
+        .with_title("多 CDN 回退")
+        .with_content(Content::Image(ImageContent::new().with_url_candidates(
+            vec![
+                format!("{REFUSED}/cover.jpg"),
+                "https://p11.douyinpic.com/cover.jpg".to_string(),
+            ],
+        )))
+        .with_content(Content::Audio(AudioContent::new().with_url_candidates(
+            vec![
+                format!("{REFUSED}/bgm.mp3"),
+                "https://sf11.douyinstatic.com/bgm.mp3".to_string(),
+            ],
+        )));
+    let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
+
+    let outputs = engine.render(&result).await.unwrap();
+    assert_eq!(
+        describe_outputs(&outputs, app.data_path()),
+        [
+            "text [抖音] | 多 CDN 回退",
+            "image file backup-image",
+            "audio file backup-audio",
+        ]
+    );
+    assert_eq!((img_backup.hits(), audio_backup.hits()), (1, 1));
+    fake.assert_no_unmatched();
+}

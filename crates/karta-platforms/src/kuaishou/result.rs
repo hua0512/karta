@@ -44,13 +44,21 @@ fn build_photo_result(photo: &PhotoInfo) -> ParseResult {
     let mut contents = Vec::new();
 
     // Check for video
-    if let Some(video_url) = photo
+    let mut video_urls = Vec::new();
+    for url in photo
         .main_mv_urls
-        .as_ref()
-        .and_then(|urls| urls.first())
-        .and_then(|info| info.url.as_deref())
+        .iter()
+        .flatten()
+        .filter_map(|info| info.url.as_deref())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
     {
-        let mut video = VideoContent::new().with_url(video_url);
+        if !video_urls.iter().any(|existing| existing == url) {
+            video_urls.push(url.to_owned());
+        }
+    }
+    if !video_urls.is_empty() {
+        let mut video = VideoContent::new().with_url_candidates(video_urls);
         if let Some(cover) = &photo.cover_url {
             video = video.with_cover(cover);
         }

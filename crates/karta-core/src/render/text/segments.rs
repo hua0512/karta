@@ -1,7 +1,7 @@
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, stream};
 
-use crate::data::{Content, ParseResult};
+use crate::data::{Content, ImageContent, ParseResult};
 use crate::download::SharedDownloader;
 use crate::http;
 use crate::message::MessageSegment;
@@ -74,11 +74,7 @@ impl<'a> SegmentCollector<'a> {
 
         for content in &repost.contents {
             if let Content::Image(image) = content {
-                if let Some(path) = &image.path {
-                    self.push_immediate(MessageSegment::image_file(path.clone()));
-                } else if let Some(url) = &image.url {
-                    self.push_image_url(url, repost.platform);
-                }
+                self.push_image(image, repost.platform);
             }
         }
     }
@@ -112,11 +108,7 @@ impl<'a> SegmentCollector<'a> {
                 });
             }
             Content::Image(image) => {
-                if let Some(path) = &image.path {
-                    self.push_immediate(MessageSegment::image_file(path.clone()));
-                } else if let Some(url) = &image.url {
-                    self.push_image_url(url, self.platform);
-                }
+                self.push_image(image, self.platform);
                 // A caption belongs with its image; the text path has no other
                 // way to surface it.
                 if let Some(alt) = image.alt.as_deref().filter(|alt| !alt.trim().is_empty()) {
@@ -126,12 +118,14 @@ impl<'a> SegmentCollector<'a> {
             Content::Audio(audio) => {
                 if let Some(path) = &audio.path {
                     self.push_immediate(MessageSegment::audio_file(path.clone()));
-                } else if let Some(url) = audio.url.as_deref().filter(|url| !url.trim().is_empty())
-                {
-                    if self.options.download_media {
-                        self.push_audio_download(url.to_string());
-                    } else {
-                        self.push_immediate(MessageSegment::audio_url(url));
+                } else {
+                    let urls = audio.url_candidates();
+                    if let Some(primary_url) = urls.first() {
+                        if self.options.download_media {
+                            self.push_audio_download(urls);
+                        } else {
+                            self.push_immediate(MessageSegment::audio_url(primary_url));
+                        }
                     }
                 }
             }
@@ -157,11 +151,7 @@ impl<'a> SegmentCollector<'a> {
             }
             Content::Graphics(graphics) => {
                 for image in &graphics.images {
-                    if let Some(path) = &image.path {
-                        self.push_immediate(MessageSegment::image_file(path.clone()));
-                    } else if let Some(url) = &image.url {
-                        self.push_image_url(url, self.platform);
-                    }
+                    self.push_image(image, self.platform);
                 }
             }
         }
@@ -173,36 +163,52 @@ impl<'a> SegmentCollector<'a> {
         }
     }
 
-    fn push_image_url(&mut self, url: &str, platform: crate::constants::Platform) {
+    fn push_image(&mut self, image: &ImageContent, platform: crate::constants::Platform) {
+        if let Some(path) = &image.path {
+            self.push_immediate(MessageSegment::image_file(path.clone()));
+            return;
+        }
+        let urls = image.url_candidates();
+        let Some(primary_url) = urls.first().cloned() else {
+            return;
+        };
         if !self.options.download_media {
-            self.push_immediate(MessageSegment::image_url(url));
+            self.push_immediate(MessageSegment::image_url(&primary_url));
             return;
         }
 
-        let url = url.to_string();
         let downloader = self.downloader.clone();
         self.push_download(async move {
             let headers = http::download_headers_for_platform(platform);
-            match downloader.download_image(&url, Some(headers)).await {
+            match downloader
+                .download_image_candidates(&urls, Some(headers))
+                .await
+            {
                 Ok(path) => Some(MessageSegment::image_file(path)),
                 Err(e) => {
                     tracing::warn!("Failed to download image: {e}");
-                    Some(MessageSegment::image_url(&url))
+                    Some(MessageSegment::image_url(&primary_url))
                 }
             }
         });
     }
 
-    fn push_audio_download(&mut self, url: String) {
+    fn push_audio_download(&mut self, urls: Vec<String>) {
+        let Some(primary_url) = urls.first().cloned() else {
+            return;
+        };
         let downloader = self.downloader.clone();
         let platform = self.platform;
         self.push_download(async move {
             let headers = http::download_headers_for_platform(platform);
-            match downloader.download_audio(&url, Some(headers)).await {
+            match downloader
+                .download_audio_candidates(&urls, Some(headers))
+                .await
+            {
                 Ok(path) => Some(MessageSegment::audio_file(path)),
                 Err(e) => {
                     tracing::warn!("Failed to download audio: {e}");
-                    Some(MessageSegment::audio_url(&url))
+                    Some(MessageSegment::audio_url(&primary_url))
                 }
             }
         });

@@ -26,6 +26,9 @@ pub struct Author {
     pub uid: Option<String>,
     /// Author's avatar URL
     pub avatar: Option<String>,
+    /// Alternate avatar image URLs, in retry order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub avatar_backup_urls: Vec<String>,
     /// Author's profile URL
     pub url: Option<String>,
     /// Author's bio/description
@@ -38,6 +41,7 @@ impl Author {
             name: name.into(),
             uid: None,
             avatar: None,
+            avatar_backup_urls: Vec::new(),
             url: None,
             description: None,
         }
@@ -51,6 +55,18 @@ impl Author {
     pub fn with_avatar(mut self, avatar: impl Into<String>) -> Self {
         self.avatar = Some(avatar.into());
         self
+    }
+
+    pub fn with_avatar_candidates(mut self, urls: Vec<String>) -> Self {
+        if let Some((primary, backups)) = super::split_url_candidates(urls) {
+            self.avatar = Some(primary);
+            self.avatar_backup_urls = backups;
+        }
+        self
+    }
+
+    pub fn avatar_url_candidates(&self) -> Vec<String> {
+        super::merge_url_candidates(self.avatar.as_ref(), &self.avatar_backup_urls)
     }
 
     pub fn with_url(mut self, url: impl Into<String>) -> Self {

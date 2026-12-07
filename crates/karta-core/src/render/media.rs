@@ -53,23 +53,42 @@ fn is_remote_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
+fn remote_url_candidates(urls: Vec<String>) -> Vec<String> {
+    urls.into_iter().filter(|url| is_remote_url(url)).collect()
+}
+
+async fn download_candidate_image(
+    downloader: &SharedDownloader,
+    platform: crate::constants::Platform,
+    urls: &[String],
+    label: &'static str,
+) -> Option<std::path::PathBuf> {
+    let primary_url = urls.first()?;
+    let headers = http::download_headers_for_platform(platform);
+    match downloader
+        .download_image_candidates(urls, Some(headers))
+        .await
+    {
+        Ok(path) => Some(path),
+        Err(err) => {
+            tracing::warn!(url = %primary_url, "Failed to download {label}: {err}");
+            None
+        }
+    }
+}
+
 async fn download_dynamic_cover(
     downloader: &SharedDownloader,
     platform: crate::constants::Platform,
     idx: usize,
     cover_url: String,
 ) -> Option<Patch> {
-    let headers = http::download_headers_for_platform(platform);
-    match downloader.download_cover(&cover_url, Some(headers)).await {
-        Ok(path) => Some(Patch::DynamicCover {
-            idx,
-            path: path.to_string_lossy().to_string(),
-        }),
-        Err(err) => {
-            tracing::warn!(url = %cover_url, "Failed to download dynamic cover: {err}");
-            None
-        }
-    }
+    let path =
+        download_candidate_image(downloader, platform, &[cover_url], "dynamic cover").await?;
+    Some(Patch::DynamicCover {
+        idx,
+        path: path.to_string_lossy().to_string(),
+    })
 }
 
 /// Apply option-driven mutations that hold for every render, whether or not
@@ -131,18 +150,13 @@ async fn hydrate_media_inner(
     > = Vec::new();
 
     if let Some(author) = &result.author
-        && let Some(avatar_url) = author.avatar.clone().filter(|url| is_remote_url(url))
+        && author.avatar.as_deref().is_some_and(is_remote_url)
     {
+        let avatar_urls = remote_url_candidates(author.avatar_url_candidates());
         let downloader = downloader.clone();
         futures.push(Box::pin(async move {
-            let headers = http::download_headers_for_platform(platform);
-            let path = match downloader.download_avatar(&avatar_url, Some(headers)).await {
-                Ok(path) => path,
-                Err(e) => {
-                    tracing::warn!(url = %avatar_url, "Failed to download avatar: {e}");
-                    return None;
-                }
-            };
+            let path =
+                download_candidate_image(&downloader, platform, &avatar_urls, "avatar").await?;
             Some(Patch::AuthorAvatar(path.to_string_lossy().to_string()))
         }));
     }
@@ -157,35 +171,35 @@ async fn hydrate_media_inner(
                     .filter(|url| !url.is_empty());
                 if let Some(cover_url) = remote_cover {
                     if is_remote_url(cover_url) {
-                        let cover_url = cover_url.to_string();
+                        let cover_urls = remote_url_candidates(video.cover_url_candidates());
                         let local_video = video.path.clone();
                         let downloader = downloader.clone();
                         futures.push(Box::pin(async move {
-                            let headers = http::download_headers_for_platform(platform);
-                            match downloader.download_cover(&cover_url, Some(headers)).await {
+                            if let Some(path) = download_candidate_image(
+                                &downloader,
+                                platform,
+                                &cover_urls,
+                                "video cover",
+                            )
+                            .await
+                            {
+                                return Some(Patch::VideoCover {
+                                    idx,
+                                    path: path.to_string_lossy().to_string(),
+                                });
+                            }
+                            let video_path = local_video?;
+                            match downloader.extract_video_cover(&video_path).await {
                                 Ok(path) => Some(Patch::VideoCover {
                                     idx,
                                     path: path.to_string_lossy().to_string(),
                                 }),
-                                Err(e) => {
+                                Err(extract_err) => {
                                     tracing::warn!(
-                                        url = %cover_url,
-                                        "Failed to download video cover: {e}"
+                                        path = ?video_path,
+                                        "Failed to extract fallback video cover: {extract_err}"
                                     );
-                                    let video_path = local_video?;
-                                    match downloader.extract_video_cover(&video_path).await {
-                                        Ok(path) => Some(Patch::VideoCover {
-                                            idx,
-                                            path: path.to_string_lossy().to_string(),
-                                        }),
-                                        Err(extract_err) => {
-                                            tracing::warn!(
-                                                path = ?video_path,
-                                                "Failed to extract fallback video cover: {extract_err}"
-                                            );
-                                            None
-                                        }
-                                    }
+                                    None
                                 }
                             }
                         }));
@@ -247,42 +261,29 @@ async fn hydrate_media_inner(
                 }
             }
             Content::Image(image) => {
-                if image.path.is_none()
-                    && let Some(url) = image.url.clone()
-                {
+                let urls = image.url_candidates();
+                if image.path.is_none() && !urls.is_empty() {
                     let downloader = downloader.clone();
                     futures.push(Box::pin(async move {
-                        let headers = http::download_headers_for_platform(platform);
-                        let path = match downloader.download_image(&url, Some(headers)).await {
-                            Ok(path) => path,
-                            Err(e) => {
-                                tracing::warn!(url = %url, "Failed to download image: {e}");
-                                return None;
-                            }
-                        };
+                        let path =
+                            download_candidate_image(&downloader, platform, &urls, "image").await?;
                         Some(Patch::ImagePath { idx, path })
                     }));
                 }
             }
             Content::Graphics(graphics) => {
-                for (img_idx, ImageContent { path, url, .. }) in graphics.images.iter().enumerate()
-                {
-                    if path.is_none()
-                        && let Some(url) = url.clone()
-                    {
+                for (img_idx, image) in graphics.images.iter().enumerate() {
+                    let urls = image.url_candidates();
+                    if image.path.is_none() && !urls.is_empty() {
                         let downloader = downloader.clone();
                         futures.push(Box::pin(async move {
-                            let headers = http::download_headers_for_platform(platform);
-                            let path = match downloader.download_image(&url, Some(headers)).await {
-                                Ok(path) => path,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        url = %url,
-                                        "Failed to download graphics image: {e}"
-                                    );
-                                    return None;
-                                }
-                            };
+                            let path = download_candidate_image(
+                                &downloader,
+                                platform,
+                                &urls,
+                                "graphics image",
+                            )
+                            .await?;
                             Some(Patch::GraphicsImagePath { idx, img_idx, path })
                         }));
                     }
@@ -341,11 +342,13 @@ async fn hydrate_media_inner(
             Patch::AuthorAvatar(path) => {
                 if let Some(author) = &mut result.author {
                     author.avatar = Some(path);
+                    author.avatar_backup_urls.clear();
                 }
             }
             Patch::VideoCover { idx, path } => {
                 if let Some(Content::Video(video)) = result.contents.get_mut(idx) {
                     video.cover = Some(path);
+                    video.cover_backup_urls.clear();
                 }
             }
             Patch::VideoResolved {
@@ -371,6 +374,7 @@ async fn hydrate_media_inner(
                 if let Some(Content::Image(image)) = result.contents.get_mut(idx) {
                     image.path = Some(path);
                     image.url = None;
+                    image.backup_urls.clear();
                 }
             }
             Patch::GraphicsImagePath { idx, img_idx, path } => {
@@ -379,6 +383,7 @@ async fn hydrate_media_inner(
                 {
                     image.path = Some(path);
                     image.url = None;
+                    image.backup_urls.clear();
                 }
             }
             Patch::DynamicGif { idx, path } => {
@@ -418,10 +423,14 @@ enum OrderedItem {
     Deferred(MessageSegment),
 }
 
-fn image_message_output(image: &ImageContent, fallback_alt: Option<&str>) -> Option<MessageOutput> {
+fn image_message_output(
+    image: &ImageContent,
+    fallback_alt: Option<&str>,
+    allow_remote_url: bool,
+) -> Option<MessageOutput> {
     let img_seg = if let Some(path) = &image.path {
         MessageSegment::image_file(path.clone())
-    } else if let Some(url) = &image.url {
+    } else if allow_remote_url && let Some(url) = &image.url {
         MessageSegment::image_url(url)
     } else {
         return None;
@@ -458,6 +467,10 @@ pub(crate) async fn append_media_messages(
     mut resolved_videos: HashMap<usize, Option<MessageSegment>>,
 ) {
     let platform = result.platform;
+    // When `download_media` is on, hydration already attempted every image
+    // candidate; forwarding a failed remote URL causes OneBot/NapCat to time
+    // out on the same host and fail the whole forward chunk.
+    let allow_remote_image_url = !options.download_media;
 
     let mut has_inline_text = false;
     let mut immediate: Vec<(OrderKey, OrderedItem)> = Vec::new();
@@ -486,7 +499,7 @@ pub(crate) async fn append_media_messages(
                 }));
             }
             Content::Image(image) => {
-                if let Some(msg) = image_message_output(image, None) {
+                if let Some(msg) = image_message_output(image, None, allow_remote_image_url) {
                     immediate.push(((order, 0), OrderedItem::MergeableMedia(msg)));
                 }
             }
@@ -503,20 +516,25 @@ pub(crate) async fn append_media_messages(
                         (order, 0),
                         OrderedItem::Deferred(MessageSegment::audio_file(path.clone())),
                     ));
-                } else if let Some(url) = audio.url.as_ref().filter(|url| !url.trim().is_empty()) {
-                    let url = url.clone();
-                    let downloader = downloader.clone();
-                    downloads.push(Box::pin(async move {
-                        let headers = http::download_headers_for_platform(platform);
-                        let segment = match downloader.download_audio(&url, Some(headers)).await {
-                            Ok(path) => MessageSegment::audio_file(path),
-                            Err(e) => {
-                                tracing::warn!("Failed to download audio: {e}");
-                                MessageSegment::audio_url(&url)
-                            }
-                        };
-                        ((order, 0), Some(OrderedItem::Deferred(segment)))
-                    }));
+                } else {
+                    let urls = audio.url_candidates();
+                    if let Some(primary_url) = urls.first().cloned() {
+                        let downloader = downloader.clone();
+                        downloads.push(Box::pin(async move {
+                            let headers = http::download_headers_for_platform(platform);
+                            let segment = match downloader
+                                .download_audio_candidates(&urls, Some(headers))
+                                .await
+                            {
+                                Ok(path) => MessageSegment::audio_file(path),
+                                Err(e) => {
+                                    tracing::warn!("Failed to download audio: {e}");
+                                    MessageSegment::audio_url(&primary_url)
+                                }
+                            };
+                            ((order, 0), Some(OrderedItem::Deferred(segment)))
+                        }));
+                    }
                 }
             }
             Content::Dynamic(dynamic) => {
@@ -554,7 +572,9 @@ pub(crate) async fn append_media_messages(
                     let fallback_alt = (img_idx == 0)
                         .then_some(graphics.alt_text.as_deref())
                         .flatten();
-                    if let Some(msg) = image_message_output(image, fallback_alt) {
+                    if let Some(msg) =
+                        image_message_output(image, fallback_alt, allow_remote_image_url)
+                    {
                         immediate.push(((order, sub), OrderedItem::MergeableMedia(msg)));
                         sub += 1;
                     }

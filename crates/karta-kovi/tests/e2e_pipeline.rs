@@ -403,3 +403,43 @@ async fn forward_all_messages_keeps_audio_and_uploaded_video_standalone() {
         [REACTION_ACK, REACTION_SUCCESS]
     );
 }
+
+#[tokio::test]
+async fn image_mode_drops_unreachable_image_instead_of_forwarding_dead_url() {
+    // Mirrors the live-room failure: image mode + download_media +
+    // forward_contents where the single cover image cannot be downloaded.
+    // The rendered card is delivered cleanly without sending a doomed forward
+    // request containing the dead remote URL.
+    let result = bili_result("unreachable cover").with_content(Content::Image(
+        ImageContent::new().with_url("http://127.0.0.1:1/dead-cover.jpg"),
+    ));
+    let adapter = start(
+        json!({
+            "render_type": "image",
+            "download_media": true,
+            "forward_contents": true,
+            "emoji_enabled": false,
+            "append_url": false,
+        }),
+        vec![Arc::new(bili_parser().returning(result))],
+    )
+    .await;
+
+    let event = group_msg(100, 200, BILI_LINK);
+    let id = message_id(&event);
+    adapter
+        .push_and_wait_reaction(event, REACTION_SUCCESS)
+        .await;
+
+    let sends = adapter.bot.calls_of("send_msg");
+    assert_eq!(sends.len(), 1, "{sends:#?}");
+    assert_eq!(sends[0].params["message"][0]["type"], "image");
+    assert!(
+        adapter.bot.calls_of("send_group_forward_msg").is_empty(),
+        "dead image URL must not trigger a forward send"
+    );
+    assert_eq!(
+        reactions_for(&adapter.bot.calls(), id),
+        [REACTION_ACK, REACTION_SUCCESS]
+    );
+}

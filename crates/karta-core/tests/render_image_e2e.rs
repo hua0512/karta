@@ -267,6 +267,149 @@ async fn dead_video_leaves_only_the_card() {
 }
 
 #[tokio::test]
+async fn image_avatar_and_cover_fall_back_to_backup_cdn_urls() {
+    let fake = FakeUpstream::start().await;
+    let avatar_backup = fake
+        .route("p11.douyinpic.com", "GET", "/avatar.png")
+        .reply(Reply::ok().body(png(RED)));
+    let cover_backup = fake
+        .route("p11.douyinpic.com", "GET", "/cover.png")
+        .reply(Reply::ok().body(png([15, 20, 35, 255])));
+    let image_backup = fake
+        .route("p11.douyinpic.com", "GET", "/photo.png")
+        .reply(Reply::ok().body(png([0, 128, 255, 255])));
+
+    let app = image_app(json!({
+        "download_media": true,
+        "emoji_enabled": false,
+        "image_theme_mode": "auto",
+    }));
+    let result = ParseResult::new(Platform::Douyin)
+        .with_author(Author::new("主播").with_avatar_candidates(vec![
+            "http://127.0.0.1:1/avatar.jpg".to_string(),
+            "https://p11.douyinpic.com/avatar.png".to_string(),
+        ]))
+        .with_title("测试多 CDN 回退")
+        .with_content(Content::Video(VideoContent::new().with_cover_candidates(
+            vec![
+                "http://127.0.0.1:1/cover.jpg".to_string(),
+                "https://p11.douyinpic.com/cover.png".to_string(),
+            ],
+        )))
+        .with_content(Content::Image(ImageContent::new().with_url_candidates(
+            vec![
+                "http://127.0.0.1:1/photo.webp".to_string(),
+                "http://127.0.0.1:1/photo.jpg".to_string(),
+                "https://p11.douyinpic.com/photo.png".to_string(),
+            ],
+        )));
+    let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
+
+    let files = output_files(&engine.render(&result).await.unwrap());
+    assert_eq!(files.len(), 2, "{files:?}");
+    let card = assert_card(&files[0], app.data_path());
+    // The dark backup cover hydrated and drove Auto into dark mode.
+    let corner = card.get_pixel(4, 4);
+    assert!(
+        corner[0] < 90 && corner[1] < 90 && corner[2] < 110,
+        "{corner:?}"
+    );
+    assert_eq!(std::fs::read(&files[1]).unwrap(), png([0, 128, 255, 255]));
+    assert_eq!(avatar_backup.hits(), 1);
+    assert_eq!(cover_backup.hits(), 1);
+    assert_eq!(image_backup.hits(), 1);
+    fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn failed_image_downloads_are_not_forwarded_as_remote_urls() {
+    let fake = FakeUpstream::start().await;
+    let healthy = fake
+        .route("p11.douyinpic.com", "GET", "/ok.png")
+        .reply(Reply::ok().body(png(RED)));
+    let app = image_app(json!({
+        "download_media": true,
+        "forward_contents": true,
+        "emoji_enabled": false,
+    }));
+    let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
+
+    // 1. Single dead image (e.g. unreachable live cover): only the card is emitted;
+    // no bundle with a dead remote image URL is handed to OneBot.
+    let live = ParseResult::new(Platform::Douyin)
+        .with_title("测试直播间")
+        .with_extra("类型", "直播")
+        .with_content(Content::Image(
+            ImageContent::new().with_url("http://127.0.0.1:1/dead-cover.jpg"),
+        ));
+    let live_outputs = engine.render(&live).await.unwrap();
+    let live_files = output_files(&live_outputs);
+    assert_eq!(live_files.len(), 1, "{live_outputs:?}");
+    assert_card(&live_files[0], app.data_path());
+
+    // 2. Gallery with one dead image and one healthy image: the forward bundle
+    // contains only the downloaded local file, never the dead remote URL.
+    let gallery = ParseResult::new(Platform::Douyin)
+        .with_title("部分图片失败的图集")
+        .with_content(Content::Image(
+            ImageContent::new().with_url("http://127.0.0.1:1/dead.jpg"),
+        ))
+        .with_content(Content::Image(
+            ImageContent::new().with_url("https://p11.douyinpic.com/ok.png"),
+        ));
+    let gallery_outputs = engine.render(&gallery).await.unwrap();
+    assert_eq!(gallery_outputs.len(), 2, "{gallery_outputs:?}");
+    let RenderOutput::Bundle(items) = &gallery_outputs[1] else {
+        panic!("expected a forward bundle: {gallery_outputs:?}");
+    };
+    assert_eq!(items.len(), 1, "{items:?}");
+    let [seg] = items[0].segments.as_slice() else {
+        panic!("expected single image segment: {items:?}");
+    };
+    assert_eq!(seg.segment_type, SegmentType::Image);
+    assert!(seg.file_path.is_some(), "must be a local file: {seg:?}");
+    assert!(seg.url.is_none(), "dead remote URL must not leak: {seg:?}");
+    assert_eq!(healthy.hits(), 1);
+    fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn image_candidates_retry_same_host_on_http_error_after_other_hosts() {
+    let fake = FakeUpstream::start().await;
+    let first = fake
+        .route("p3.douyinpic.com", "GET", "/cover.webp")
+        .reply(Reply::status(404));
+    let other_host = fake
+        .route("p11.douyinpic.com", "GET", "/cover.webp")
+        .reply(Reply::status(404));
+    let same_host_alt = fake
+        .route("p3.douyinpic.com", "GET", "/cover.jpg")
+        .reply(Reply::ok().body("recovered-jpg"));
+
+    let app = image_app(json!({ "download_media": true, "emoji_enabled": false }));
+    let downloader = fake.downloader(app.config(), app.data_path());
+    let path = downloader
+        .download_image_candidates(
+            &[
+                "https://p3.douyinpic.com/cover.webp".to_string(),
+                "https://p3.douyinpic.com/cover.jpg".to_string(),
+                "https://p11.douyinpic.com/cover.webp".to_string(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"recovered-jpg");
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("jpg"));
+    assert_eq!(
+        (first.hits(), other_host.hits(), same_host_alt.hits()),
+        (1, 1, 1)
+    );
+    fake.assert_no_unmatched();
+}
+
+#[tokio::test]
 async fn card_renders_tags_metrics_and_native_repost() {
     use karta_core::config::ImageHeaderStyle;
     use karta_core::render::{RenderOptions, image::ImageRenderer};

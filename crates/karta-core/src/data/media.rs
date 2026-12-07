@@ -32,6 +32,9 @@ pub struct AudioContent {
     pub path: Option<PathBuf>,
     /// Remote URL
     pub url: Option<String>,
+    /// Alternate URLs for the same audio, in retry order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_urls: Vec<String>,
     /// Duration in seconds
     pub duration: Option<u64>,
     /// File size in bytes
@@ -47,6 +50,7 @@ impl AudioContent {
         Self {
             path: None,
             url: None,
+            backup_urls: Vec::new(),
             duration: None,
             size: None,
             title: None,
@@ -57,6 +61,18 @@ impl AudioContent {
     pub fn with_url(mut self, url: impl Into<String>) -> Self {
         self.url = Some(url.into());
         self
+    }
+
+    pub fn with_url_candidates(mut self, urls: Vec<String>) -> Self {
+        if let Some((primary, backups)) = super::split_url_candidates(urls) {
+            self.url = Some(primary);
+            self.backup_urls = backups;
+        }
+        self
+    }
+
+    pub fn url_candidates(&self) -> Vec<String> {
+        super::merge_url_candidates(self.url.as_ref(), &self.backup_urls)
     }
 
     pub fn with_path(mut self, path: PathBuf) -> Self {
@@ -99,6 +115,9 @@ pub struct ImageContent {
     pub path: Option<PathBuf>,
     /// Remote URL
     pub url: Option<String>,
+    /// Alternate URLs for the same image, in retry order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_urls: Vec<String>,
     /// Width in pixels
     pub width: Option<u32>,
     /// Height in pixels
@@ -116,6 +135,7 @@ impl ImageContent {
         Self {
             path: None,
             url: None,
+            backup_urls: Vec::new(),
             width: None,
             height: None,
             size: None,
@@ -126,6 +146,18 @@ impl ImageContent {
     pub fn with_url(mut self, url: impl Into<String>) -> Self {
         self.url = Some(url.into());
         self
+    }
+
+    pub fn with_url_candidates(mut self, urls: Vec<String>) -> Self {
+        if let Some((primary, backups)) = super::split_url_candidates(urls) {
+            self.url = Some(primary);
+            self.backup_urls = backups;
+        }
+        self
+    }
+
+    pub fn url_candidates(&self) -> Vec<String> {
+        super::merge_url_candidates(self.url.as_ref(), &self.backup_urls)
     }
 
     pub fn with_path(mut self, path: PathBuf) -> Self {
@@ -179,6 +211,9 @@ pub struct VideoContent {
     pub audio_backup_urls: Vec<String>,
     /// Cover image URL
     pub cover: Option<String>,
+    /// Alternate cover image URLs, in retry order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cover_backup_urls: Vec<String>,
     /// Duration in seconds
     pub duration: Option<u64>,
     /// Width in pixels
@@ -209,6 +244,7 @@ impl VideoContent {
             audio_url: None,
             audio_backup_urls: Vec::new(),
             cover: None,
+            cover_backup_urls: Vec::new(),
             duration: None,
             width: None,
             height: None,
@@ -224,10 +260,10 @@ impl VideoContent {
         self
     }
 
-    pub fn with_url_candidates(mut self, mut urls: Vec<String>) -> Self {
-        if !urls.is_empty() {
-            self.url = Some(urls.remove(0));
-            self.backup_urls = urls;
+    pub fn with_url_candidates(mut self, urls: Vec<String>) -> Self {
+        if let Some((primary, backups)) = super::split_url_candidates(urls) {
+            self.url = Some(primary);
+            self.backup_urls = backups;
         }
         self
     }
@@ -244,47 +280,47 @@ impl VideoContent {
 
     pub fn with_stream_candidates(
         mut self,
-        mut video_urls: Vec<String>,
-        mut audio_urls: Vec<String>,
+        video_urls: Vec<String>,
+        audio_urls: Vec<String>,
     ) -> Self {
-        if !video_urls.is_empty() {
-            self.video_url = Some(video_urls.remove(0));
-            self.video_backup_urls = video_urls;
+        if let Some((primary, backups)) = super::split_url_candidates(video_urls) {
+            self.video_url = Some(primary);
+            self.video_backup_urls = backups;
         }
-        if !audio_urls.is_empty() {
-            self.audio_url = Some(audio_urls.remove(0));
-            self.audio_backup_urls = audio_urls;
+        if let Some((primary, backups)) = super::split_url_candidates(audio_urls) {
+            self.audio_url = Some(primary);
+            self.audio_backup_urls = backups;
         }
         self
     }
 
     pub fn video_url_candidates(&self) -> Vec<String> {
-        self.video_url
-            .iter()
-            .cloned()
-            .chain(self.video_backup_urls.iter().cloned())
-            .collect()
+        super::merge_url_candidates(self.video_url.as_ref(), &self.video_backup_urls)
     }
 
     pub fn audio_url_candidates(&self) -> Vec<String> {
-        self.audio_url
-            .iter()
-            .cloned()
-            .chain(self.audio_backup_urls.iter().cloned())
-            .collect()
+        super::merge_url_candidates(self.audio_url.as_ref(), &self.audio_backup_urls)
     }
 
     pub fn url_candidates(&self) -> Vec<String> {
-        self.url
-            .iter()
-            .cloned()
-            .chain(self.backup_urls.iter().cloned())
-            .collect()
+        super::merge_url_candidates(self.url.as_ref(), &self.backup_urls)
     }
 
     pub fn with_cover(mut self, cover: impl Into<String>) -> Self {
         self.cover = Some(cover.into());
         self
+    }
+
+    pub fn with_cover_candidates(mut self, urls: Vec<String>) -> Self {
+        if let Some((primary, backups)) = super::split_url_candidates(urls) {
+            self.cover = Some(primary);
+            self.cover_backup_urls = backups;
+        }
+        self
+    }
+
+    pub fn cover_url_candidates(&self) -> Vec<String> {
+        super::merge_url_candidates(self.cover.as_ref(), &self.cover_backup_urls)
     }
 
     pub fn with_duration(mut self, duration: u64) -> Self {

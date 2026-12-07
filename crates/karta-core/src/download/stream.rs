@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -165,28 +166,68 @@ impl StreamDownloader {
     /// Download the first URL in `urls` that succeeds.
     ///
     /// `urls` is a ranked candidate list for the *same* media (a primary CDN
-    /// followed by its backups). Only [`DownloadError::is_retriable`] failures
-    /// advance to the next candidate; a size or duration rejection aborts
-    /// immediately because every mirror serves identical bytes.
+    /// followed by its backups). Distinct `(host, port)` endpoints are tried
+    /// before repeating an already-tried endpoint, and an endpoint that fails
+    /// TCP/TLS connection establishment is skipped for the rest of this call so
+    /// alternate variants on the same blackholed host do not burn the render
+    /// timeout. Only [`DownloadError::is_retriable`] failures advance to the
+    /// next candidate; a size or duration rejection aborts immediately because
+    /// every mirror serves identical bytes.
     async fn download_first_available(
         &self,
         urls: &[String],
-        extension: &str,
+        extension_for_url: impl Fn(&str) -> &'static str,
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
+        let candidates = prioritize_distinct_endpoints(urls);
+        let mut dead_endpoints: HashSet<EndpointKey> = HashSet::new();
         let mut last_error: Option<DownloadError> = None;
 
-        for (index, url) in urls.iter().enumerate() {
-            match self.download(url, extension, headers.clone()).await {
+        for (index, candidate) in candidates.iter().enumerate() {
+            if candidate
+                .endpoint
+                .as_ref()
+                .is_some_and(|ep| dead_endpoints.contains(ep))
+            {
+                tracing::debug!(
+                    url = %candidate.url,
+                    "Skipping backup URL on endpoint that already failed to connect"
+                );
+                continue;
+            }
+
+            let extension = extension_for_url(&candidate.url);
+            match self
+                .download(&candidate.url, extension, headers.clone())
+                .await
+            {
                 Ok(path) => {
                     if index > 0 {
-                        tracing::debug!(index, url, "Fell back to a backup download URL");
+                        tracing::debug!(index, url = %candidate.url, "Fell back to a backup download URL");
                     }
                     return Ok(path);
                 }
-                Err(e) if e.is_retriable() && index + 1 < urls.len() => {
-                    tracing::warn!(error = %e, url, "Download URL failed, trying the next candidate");
-                    last_error = Some(e);
+                Err(e) if e.is_retriable() => {
+                    if is_connect_error(&e)
+                        && let Some(ep) = &candidate.endpoint
+                    {
+                        dead_endpoints.insert(ep.clone());
+                    }
+                    let has_remaining = candidates[index + 1..].iter().any(|next| {
+                        next.endpoint
+                            .as_ref()
+                            .is_none_or(|ep| !dead_endpoints.contains(ep))
+                    });
+                    if has_remaining {
+                        tracing::warn!(
+                            error = %e,
+                            url = %candidate.url,
+                            "Download URL failed, trying the next candidate"
+                        );
+                        last_error = Some(e);
+                    } else {
+                        return Err(e);
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -202,11 +243,7 @@ impl StreamDownloader {
         urls: &[String],
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
-        let extension = urls
-            .first()
-            .map(|url| video_extension_from_url(url))
-            .unwrap_or("mp4");
-        self.download_first_available(urls, extension, headers)
+        self.download_first_available(urls, video_extension_from_url, headers)
             .await
     }
 
@@ -269,6 +306,16 @@ impl StreamDownloader {
         self.download(url, extension, headers).await
     }
 
+    /// Download an image, falling back through backup URLs.
+    pub async fn download_image_candidates(
+        &self,
+        urls: &[String],
+        headers: Option<HeaderMap>,
+    ) -> Result<PathBuf, DownloadError> {
+        self.download_first_available(urls, image_extension_from_url, headers)
+            .await
+    }
+
     /// Download an audio file
     pub async fn download_audio(
         &self,
@@ -285,11 +332,7 @@ impl StreamDownloader {
         urls: &[String],
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
-        let extension = urls
-            .first()
-            .map(|url| audio_extension_from_url(url))
-            .unwrap_or("mp3");
-        self.download_first_available(urls, extension, headers)
+        self.download_first_available(urls, audio_extension_from_url, headers)
             .await
     }
 
@@ -347,8 +390,8 @@ impl StreamDownloader {
         let audio_headers = headers;
 
         let (video_result, audio_result) = tokio::join!(
-            self.download_first_available(video_urls, "m4v", video_headers),
-            self.download_first_available(audio_urls, "m4a", audio_headers)
+            self.download_first_available(video_urls, |_| "m4v", video_headers),
+            self.download_first_available(audio_urls, |_| "m4a", audio_headers)
         );
 
         let video_path = video_result?;
@@ -589,6 +632,15 @@ impl StreamDownloader {
         self.download_image(url, headers).await
     }
 
+    /// Download an avatar image, falling back through backup URLs.
+    pub async fn download_avatar_candidates(
+        &self,
+        urls: &[String],
+        headers: Option<HeaderMap>,
+    ) -> Result<PathBuf, DownloadError> {
+        self.download_image_candidates(urls, headers).await
+    }
+
     /// Download a cover image for rendering
     pub async fn download_cover(
         &self,
@@ -596,6 +648,15 @@ impl StreamDownloader {
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
         self.download_image(url, headers).await
+    }
+
+    /// Download a cover image, falling back through backup URLs.
+    pub async fn download_cover_candidates(
+        &self,
+        urls: &[String],
+        headers: Option<HeaderMap>,
+    ) -> Result<PathBuf, DownloadError> {
+        self.download_image_candidates(urls, headers).await
     }
 
     /// Extract and cache a JPEG cover frame from a local video file.
@@ -626,6 +687,68 @@ impl StreamDownloader {
 
 /// Shared downloader type
 pub type SharedDownloader = Arc<StreamDownloader>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EndpointKey {
+    host: String,
+    port: Option<u16>,
+}
+
+impl EndpointKey {
+    fn from_url(raw: &str) -> Option<Self> {
+        let parsed = url::Url::parse(raw).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        Some(Self {
+            host,
+            port: parsed.port_or_known_default(),
+        })
+    }
+}
+
+struct DownloadCandidate {
+    url: String,
+    endpoint: Option<EndpointKey>,
+}
+
+fn is_connect_error(error: &DownloadError) -> bool {
+    matches!(error, DownloadError::Http(err) if err.is_connect())
+}
+
+/// Deduplicate `urls` and place the first candidate of each distinct
+/// `(host, port)` endpoint before alternate URLs on already-seen endpoints.
+///
+/// The primary URL (`urls[0]`) is always kept first, while secondary variants
+/// hosted on the same CDN domain move behind distinct CDN hosts so a single
+/// blackholed CDN host fails over immediately.
+fn prioritize_distinct_endpoints(urls: &[String]) -> Vec<DownloadCandidate> {
+    let mut seen_urls = HashSet::new();
+    let mut seen_endpoints = HashSet::new();
+    let mut primary_hosts = Vec::with_capacity(urls.len());
+    let mut repeat_hosts = Vec::new();
+
+    for raw in urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen_urls.insert(trimmed) {
+            continue;
+        }
+        let endpoint = EndpointKey::from_url(trimmed);
+        let is_repeat = endpoint
+            .as_ref()
+            .is_some_and(|ep| !seen_endpoints.insert(ep.clone()));
+        let candidate = DownloadCandidate {
+            url: trimmed.to_owned(),
+            endpoint,
+        };
+        if is_repeat {
+            repeat_hosts.push(candidate);
+        } else {
+            primary_hosts.push(candidate);
+        }
+    }
+
+    primary_hosts.extend(repeat_hosts);
+    primary_hosts
+}
 
 /// Describe an unusable `proxy` setting without echoing the URL itself,
 /// which may carry credentials.
@@ -658,5 +781,36 @@ mod tests {
             assert!(err.contains("proxy"), "{err}");
             assert!(!err.contains("secret"), "proxy credentials leaked: {err}");
         }
+    }
+
+    #[test]
+    fn prioritize_distinct_endpoints_keeps_primary_and_diversifies_hosts() {
+        let urls = vec![
+            "https://p3.douyinpic.com/a.webp".to_string(),
+            "https://p3.douyinpic.com/a.webp".to_string(),
+            "https://p3.douyinpic.com/a.jpg".to_string(),
+            "https://p11.douyinpic.com/a.webp".to_string(),
+            "http://127.0.0.1:8080/a.jpg".to_string(),
+            "http://127.0.0.1:8081/a.jpg".to_string(),
+            "https://p6.douyinpic.com/a.webp".to_string(),
+            "https://p11.douyinpic.com/a.jpg".to_string(),
+        ];
+
+        let ordered: Vec<String> = prioritize_distinct_endpoints(&urls)
+            .into_iter()
+            .map(|c| c.url)
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "https://p3.douyinpic.com/a.webp",
+                "https://p11.douyinpic.com/a.webp",
+                "http://127.0.0.1:8080/a.jpg",
+                "http://127.0.0.1:8081/a.jpg",
+                "https://p6.douyinpic.com/a.webp",
+                "https://p3.douyinpic.com/a.jpg",
+                "https://p11.douyinpic.com/a.jpg",
+            ]
+        );
     }
 }

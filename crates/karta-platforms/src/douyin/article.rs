@@ -135,22 +135,22 @@ pub(super) fn build_article_result(item: &AwemeDetail, info: &ApiArticleInfo) ->
 
     // Header poster first; the placeholder video's cover is the feed card
     // image and only stands in when there is no poster.
-    let cover = fe_data
-        .head_poster_list
-        .as_ref()
-        .and_then(|poster| poster.url_list.as_ref())
-        .and_then(|urls| urls.iter().find(|url| !url.trim().is_empty()))
-        .cloned()
-        .or_else(|| {
+    let mut cover_urls = collect_normalized_urls(
+        fe_data
+            .head_poster_list
+            .as_ref()
+            .and_then(|poster| poster.url_list.as_deref()),
+    );
+    if cover_urls.is_empty() {
+        cover_urls = collect_normalized_urls(
             item.video
                 .as_ref()
                 .and_then(|video| video.cover.as_ref())
-                .and_then(|cover| cover.url_list.as_ref())
-                .and_then(|urls| urls.first())
-                .cloned()
-        });
-    if let Some(cover) = cover.as_deref().and_then(normalize_img_url) {
-        body.push_image(cover, None);
+                .and_then(|cover| cover.url_list.as_deref()),
+        );
+    }
+    if !cover_urls.is_empty() {
+        body.push_image_candidates(cover_urls, None);
     }
 
     if let Some(markdown) = content.markdown.as_deref() {
@@ -163,8 +163,12 @@ pub(super) fn build_article_result(item: &AwemeDetail, info: &ApiArticleInfo) ->
     if body.body_images == 0
         && let Some(images) = &fe_data.image_list
     {
-        for url in images.iter().filter_map(fe_image_url) {
-            body.push_image(url, None);
+        for urls in images
+            .iter()
+            .map(fe_image_urls)
+            .filter(|urls| !urls.is_empty())
+        {
+            body.push_image_candidates(urls, None);
         }
     }
 
@@ -214,7 +218,7 @@ pub(super) fn has_body(info: &ApiArticleInfo) -> bool {
         .as_deref()
         .and_then(|raw| serde_json::from_str::<FeData>(raw).ok())
         .and_then(|data| data.image_list)
-        .is_some_and(|images| images.iter().any(|image| fe_image_url(image).is_some()))
+        .is_some_and(|images| images.iter().any(|image| !fe_image_urls(image).is_empty()))
 }
 
 /// `article_content` is normally a JSON object; older payloads may carry the
@@ -295,7 +299,14 @@ impl ArticleBody {
     }
 
     fn push_image(&mut self, url: String, alt: Option<String>) {
-        if !self.seen_urls.insert(url.clone()) {
+        self.push_image_candidates(vec![url], alt);
+    }
+
+    fn push_image_candidates(&mut self, urls: Vec<String>, alt: Option<String>) {
+        let Some(primary) = urls.first() else {
+            return;
+        };
+        if !self.seen_urls.insert(primary.clone()) {
             return;
         }
         if self.images_attached >= MAX_IMAGES {
@@ -303,7 +314,7 @@ impl ArticleBody {
             return;
         }
         self.images_attached += 1;
-        let mut image = ImageContent::new().with_url(url);
+        let mut image = ImageContent::new().with_url_candidates(urls);
         if let Some(alt) = alt {
             image = image.with_alt(alt);
         }
@@ -341,20 +352,43 @@ fn media_url_and_alt(found: &regex::Captures<'_>) -> Option<(String, Option<Stri
     normalize_img_url(src.as_str()).map(|url| (url, alt))
 }
 
-/// Best-effort URL of an `fe_data.image_list` entry: an object with a
-/// `url_list`, an object with `url`/`uri`, or a bare string.
-fn fe_image_url(value: &serde_json::Value) -> Option<String> {
-    let raw = match value {
-        serde_json::Value::String(url) => url.as_str(),
-        serde_json::Value::Object(object) => object
-            .get("url_list")
-            .and_then(|urls| urls.as_array())
-            .and_then(|urls| urls.iter().find_map(|url| url.as_str()))
-            .or_else(|| object.get("url").and_then(|url| url.as_str()))
-            .or_else(|| object.get("uri").and_then(|url| url.as_str()))?,
-        _ => return None,
-    };
-    normalize_img_url(raw)
+fn push_normalized_url(dest: &mut Vec<String>, raw: &str) {
+    if let Some(url) = normalize_img_url(raw)
+        && !dest.iter().any(|existing| existing == &url)
+    {
+        dest.push(url);
+    }
+}
+
+fn collect_normalized_urls(urls: Option<&[String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in urls.unwrap_or(&[]) {
+        push_normalized_url(&mut out, raw);
+    }
+    out
+}
+
+/// Best-effort URL candidates of an `fe_data.image_list` entry: an object with
+/// a `url_list`, an object with `url`/`uri`, or a bare string.
+fn fe_image_urls(value: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match value {
+        serde_json::Value::String(url) => push_normalized_url(&mut out, url),
+        serde_json::Value::Object(object) => {
+            if let Some(urls) = object.get("url_list").and_then(|urls| urls.as_array()) {
+                for url in urls.iter().filter_map(|url| url.as_str()) {
+                    push_normalized_url(&mut out, url);
+                }
+            }
+            for key in ["url", "uri"] {
+                if let Some(url) = object.get(key).and_then(|url| url.as_str()) {
+                    push_normalized_url(&mut out, url);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Validate and normalize an image URL: decode `&amp;`, fix scheme-less `//`
