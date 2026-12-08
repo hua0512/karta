@@ -97,7 +97,7 @@ impl ParserEngine {
         // Parse the content
         tracing::debug!(key = %cache_key, "Cache miss, parsing");
         let parse_future = parser.parse(match_result);
-        let result = if self.config.parse_timeout > 0 {
+        let mut result = if self.config.parse_timeout > 0 {
             tokio::time::timeout(Duration::from_secs(self.config.parse_timeout), parse_future)
                 .await
                 .map_err(|_| {
@@ -114,6 +114,7 @@ impl ParserEngine {
         } else {
             parse_future.await?
         };
+        result.normalize_tags();
         tracing::debug!(
             platform = %result.platform,
             title = result.title.as_deref().unwrap_or(""),

@@ -147,36 +147,6 @@ pub(super) fn draw_repost_icon(image: &mut RgbaImage, x: u32, y: u32, color: Rgb
     draw_mask(image, mask, SMALL_ICON_SIZE, x, y, color);
 }
 
-fn parse_tags(raw: &str) -> Vec<String> {
-    // Hashtag-prefixed lists (e.g. Xiaohongshu / Xiaoheihe) are whitespace-separated even if an
-    // individual tag contains a comma; bare lists (e.g. Bilibili live "虚拟,直播") split on commas.
-    let tokens: Vec<&str> = if raw.contains('#') {
-        raw.split_whitespace()
-            .map(|token| token.trim_matches([',', '，']))
-            .collect()
-    } else if raw.contains(',') || raw.contains('，') {
-        raw.split([',', '，']).collect()
-    } else {
-        raw.split_whitespace().collect()
-    };
-    let mut tags = Vec::new();
-    for token in tokens {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let normalized = if trimmed.starts_with('#') {
-            trimmed.to_string()
-        } else {
-            format!("#{trimmed}")
-        };
-        if !tags.contains(&normalized) {
-            tags.push(normalized);
-        }
-    }
-    tags
-}
-
 fn layout_tags(
     raw_tags: &[String],
     content_width: u32,
@@ -279,6 +249,7 @@ pub(super) fn parses_as_metrics(raw: &str) -> bool {
 }
 
 pub(super) fn layout(
+    tags: &[String],
     extra: &HashMap<String, String>,
     content_width: u32,
     font: &FontInfo,
@@ -286,7 +257,21 @@ pub(super) fn layout(
 ) -> Option<ExtraSectionData> {
     let mut fields: Vec<_> = extra.iter().collect();
     fields.sort_by_key(|(key, _)| *key);
-    let mut raw_tags = Vec::new();
+    let mut raw_tags: Vec<String> = Vec::new();
+    let mut push_tag = |name: &str| {
+        let cleaned = crate::data::tags::normalize_tag_name(name);
+        if cleaned.is_empty() {
+            return;
+        }
+        let pill = format!("#{cleaned}");
+        if !raw_tags.contains(&pill) {
+            raw_tags.push(pill);
+        }
+    };
+    for tag in tags {
+        push_tag(tag);
+    }
+
     let mut metrics = Vec::new();
     let mut lines = Vec::new();
     for (key, value) in fields {
@@ -324,7 +309,9 @@ pub(super) fn layout(
             }
         }
         if matches!(key.as_str(), "标签" | "tags") {
-            raw_tags.extend(parse_tags(value));
+            for parsed in crate::data::tags::parse_tag_list(value) {
+                push_tag(&parsed);
+            }
             continue;
         }
         if let Some(detail) = crate::render::extra::format_extra_entry(key, value, " ") {
@@ -523,29 +510,20 @@ mod tests {
     }
 
     #[test]
-    fn tags_parse_whitespace_and_commas_and_cap_overflow() {
-        assert_eq!(parse_tags("#川西 #日落 #川西"), vec!["#川西", "#日落"]);
-        assert_eq!(
-            parse_tags("虚拟,直播，杂谈"),
-            vec!["#虚拟", "#直播", "#杂谈"]
-        );
-        assert_eq!(parse_tags("#摄影,vlog #川西"), vec!["#摄影,vlog", "#川西"]);
-
-        let many = (1..=15)
-            .map(|i| format!("#标签{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
+    fn tags_layout_accepts_first_class_tags_legacy_extra_and_caps_overflow() {
+        let many: Vec<String> = (1..=15).map(|i| format!("标签{i}")).collect();
         let mut extra = HashMap::new();
-        extra.insert("标签".to_string(), many);
+        extra.insert("标签".to_string(), "#标签1 #标签2".to_string());
         extra.insert("点赞".to_string(), "1.2万".to_string());
         let font = extra_font();
-        let data = layout(&extra, 704, &font, &font).expect("extra layout");
+        let data = layout(&many, &extra, 704, &font, &font).expect("extra layout");
         let flat: Vec<&str> = data
             .tag_rows
             .iter()
             .flat_map(|row| row.iter().map(|t| t.text.as_str()))
             .collect();
         assert_eq!(flat.len(), MAX_TAGS_DISPLAY + 1);
+        assert_eq!(flat.first().copied(), Some("#标签1"));
         assert_eq!(flat.last().copied(), Some("+3"));
         assert_eq!(data.metric_rows.len(), 1);
         assert!(data.lines.is_empty());

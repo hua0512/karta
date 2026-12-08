@@ -285,7 +285,7 @@ pub struct SplitHeroSectionData {
     pub cover: CoverSectionData,
     /// Wrapped title lines on the right
     pub title_lines: Vec<String>,
-    /// Wrapped body lines on the right (empty when long body flows below full-width)
+    /// Wrapped body lines on the right
     pub text_lines: Vec<String>,
     /// Horizontal offset from section left edge where the right text column starts
     pub text_x_offset: u32,

@@ -69,13 +69,11 @@ pub(super) fn build_bbs_result(link: &serde_json::Value, link_id: &str) -> Parse
     }
 
     if let Some(hashtags) = link.get("hashtags").and_then(|value| value.as_array()) {
-        let tags: Vec<String> = hashtags
+        for name in hashtags
             .iter()
             .filter_map(|hashtag| hashtag.get("name").and_then(|value| value.as_str()))
-            .map(|name| format!("#{name}"))
-            .collect();
-        if !tags.is_empty() {
-            result.add_extra("标签", tags.join(" "));
+        {
+            result.add_tag(name);
         }
     }
 

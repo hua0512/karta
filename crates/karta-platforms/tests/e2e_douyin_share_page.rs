@@ -61,10 +61,8 @@ async fn rejected_api_falls_back_to_the_share_page_with_an_anonymous_ttwid() {
             .expect("douyin link matches");
 
         assert_eq!(result.platform, Platform::Douyin);
-        assert_eq!(
-            result.text.as_deref(),
-            Some("这是一个测试抖音视频 #测试 #搞笑")
-        );
+        assert_eq!(result.text.as_deref(), Some("这是一个测试抖音视频"));
+        assert_eq!(result.tags, ["测试", "搞笑"]);
         assert_eq!(
             result.author.as_ref().map(|a| a.name.as_str()),
             Some("抖音测试用户")

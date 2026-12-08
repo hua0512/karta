@@ -1,6 +1,9 @@
 use karta_core::Platform;
+use karta_core::data::tags::normalize_result_tags_with_hints;
 use karta_core::data::{Author, Content, ImageContent, ParseResult, VideoContent};
 use karta_core::error::{ParserError, Result};
+
+use super::caption::decode_topic_markup;
 
 pub(super) fn build_from_explore_data(
     data: &serde_json::Value,
@@ -37,8 +40,7 @@ fn build_result_from_note(note: &serde_json::Value) -> Result<ParseResult> {
         result = result.with_timestamp(timestamp);
     }
 
-    add_description_text(&mut result, &desc);
-    add_common_metadata(&mut result, note);
+    add_description_and_metadata(&mut result, &desc, note);
 
     Ok(result)
 }
@@ -62,8 +64,7 @@ fn build_result_from_discovery(
         result = result.with_timestamp(timestamp);
     }
 
-    add_description_text(&mut result, &desc);
-    add_common_metadata(&mut result, note_data);
+    add_description_and_metadata(&mut result, &desc, note_data);
 
     Ok(result)
 }
@@ -277,11 +278,30 @@ fn discovery_cover_url<'a>(
         })
 }
 
-fn add_description_text(result: &mut ParseResult, desc: &str) {
-    if !desc.is_empty() {
-        result.contents.push(Content::Text(desc.to_owned()));
-        result.text = Some(desc.to_owned());
+fn add_description_and_metadata(result: &mut ParseResult, desc: &str, note: &serde_json::Value) {
+    for tag in extract_note_tags(note) {
+        result.add_tag(tag);
     }
+    let (decoded_desc, markup_hints) = decode_topic_markup(desc, &result.tags);
+    if !decoded_desc.is_empty() {
+        let text = decoded_desc.into_owned();
+        result.contents.push(Content::Text(text.clone()));
+        result.text = Some(text);
+    }
+    let hint_refs: Vec<&str> = markup_hints.iter().map(String::as_str).collect();
+    normalize_result_tags_with_hints(result, &hint_refs);
+    add_common_metadata(result, note);
+}
+
+fn extract_note_tags(note: &serde_json::Value) -> Vec<&str> {
+    let Some(tags) = note.get("tagList").and_then(|value| value.as_array()) else {
+        return Vec::new();
+    };
+    tags.iter()
+        .filter_map(|tag| string_field(tag, "name"))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 fn add_common_metadata(result: &mut ParseResult, note: &serde_json::Value) {
@@ -295,17 +315,6 @@ fn add_common_metadata(result: &mut ParseResult, note: &serde_json::Value) {
             if let Some(value) = string_field(interact_info, key) {
                 result.add_extra(label, value);
             }
-        }
-    }
-
-    if let Some(tags) = note.get("tagList").and_then(|value| value.as_array()) {
-        let tags = tags
-            .iter()
-            .filter_map(|tag| string_field(tag, "name"))
-            .map(|name| format!("#{name}"))
-            .collect::<Vec<_>>();
-        if !tags.is_empty() {
-            result.add_extra("标签", tags.join(" "));
         }
     }
 
@@ -419,5 +428,116 @@ mod tests {
             panic!("expected discovery video");
         };
         assert_eq!(video.duration, Some(51));
+    }
+
+    #[test]
+    fn tag_only_desc_omits_body_text_and_keeps_tag_pills() {
+        let discovery = serde_json::json!({
+            "noteData": {
+                "data": {
+                    "noteData": {
+                        "type": "video",
+                        "title": "代入其他鱼很绝望了，但这把哨兵鱼也冤得很",
+                        "desc": "#海缸[话题]# #海参[话题]# #哨兵鱼[话题]# #搞笑[话题]# #养鱼日记[话题]#",
+                        "user": {"nickName": "冲浪少女杨美丽"},
+                        "video": {
+                            "url": "https://example.com/fish.mp4",
+                            "capa": {"duration": 77}
+                        },
+                        "tagList": [
+                            {"id": "1", "name": "海缸", "type": "topic"},
+                            {"id": "2", "name": "海参", "type": "topic"},
+                            {"id": "3", "name": "哨兵鱼", "type": "topic"},
+                            {"id": "4", "name": "搞笑", "type": "topic"},
+                            {"id": "5", "name": "养鱼日记", "type": "topic"}
+                        ]
+                    }
+                }
+            }
+        });
+
+        let result = build_from_discovery_data(&discovery).unwrap();
+        assert_eq!(result.text, None);
+        assert!(
+            !result
+                .contents
+                .iter()
+                .any(|content| matches!(content, Content::Text(_))),
+            "tag-only description should not emit a duplicate Content::Text"
+        );
+        assert_eq!(
+            result.tags,
+            vec!["海缸", "海参", "哨兵鱼", "搞笑", "养鱼日记"]
+        );
+        assert!(!result.extra.contains_key("标签"));
+    }
+
+    #[test]
+    fn explore_desc_normalizes_inline_topics_and_merges_stripped_tags() {
+        let explore = serde_json::json!({
+            "note": {
+                "noteDetailMap": {
+                    "n1": {
+                        "note": {
+                            "type": "normal",
+                            "title": "成都探店",
+                            "desc": "今天去 #成都[话题]# 吃火锅\n#美食[话题]# #夜宵[话题]#",
+                            "user": {"nickname": "吃货"},
+                            "tagList": [
+                                {"id": "1", "name": "成都", "type": "topic"},
+                                {"id": "2", "name": "美食", "type": "topic"}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let result = build_from_explore_data(&explore, "n1").unwrap();
+        assert_eq!(result.text.as_deref(), Some("今天去 #成都 吃火锅"));
+        assert!(
+            matches!(result.contents.as_slice(), [Content::Text(text)] if text == "今天去 #成都 吃火锅")
+        );
+        assert_eq!(result.tags, vec!["成都", "美食", "夜宵"]);
+    }
+
+    #[test]
+    fn unspaced_inline_xhs_topics_and_emojis_keep_prose_intact() {
+        for (desc, expected_text, expected_tags) in [
+            ("#成都[话题]#真好玩", Some("#成都 真好玩"), vec!["成都"]),
+            (
+                "周末计划\n今天去#成都[话题]#吃火锅",
+                Some("周末计划\n今天去#成都 吃火锅"),
+                vec!["成都"],
+            ),
+            (
+                "#成都[笑哭R]#火锅[话题]#",
+                Some("#成都[笑哭R]"),
+                vec!["成都", "火锅"],
+            ),
+            ("#海缸[话题]##海参[话题]#", None, vec!["海缸", "海参"]),
+        ] {
+            let explore = serde_json::json!({
+                "note": {
+                    "noteDetailMap": {
+                        "n1": {
+                            "note": {
+                                "type": "normal",
+                                "title": "测试",
+                                "desc": desc,
+                                "user": {"nickname": "测试用户"},
+                                "tagList": expected_tags
+                                    .iter()
+                                    .map(|name| serde_json::json!({"id": name, "name": name, "type": "topic"}))
+                                    .collect::<Vec<_>>()
+                            }
+                        }
+                    }
+                }
+            });
+            let result = build_from_explore_data(&explore, "n1").unwrap();
+            assert_eq!(result.text.as_deref(), expected_text, "{desc}");
+            assert_eq!(result.tags, expected_tags, "{desc}");
+        }
     }
 }

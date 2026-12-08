@@ -15,6 +15,10 @@ pub(super) enum Thumbnail {
         size: u32,
         square: bool,
     },
+    /// Cover that fills `width` for standard portrait aspect ratios (up to 3:1 tall,
+    /// capped at a 3:4 frame with center-crop for taller 9:16 covers), falling back
+    /// to aspect-preserving scaling within `MAX_COVER_HEIGHT` for landscape or
+    /// extreme aspect ratios.
     Cover {
         width: u32,
     },
@@ -75,37 +79,50 @@ impl ResizePlan {
                 plan.height = (f64::from(plan.crop_height) * scale) as u32;
             }
             Thumbnail::Cover { width: target } => {
-                let scale = (f64::from(target) / f64::from(width))
-                    .min(f64::from(MAX_COVER_HEIGHT) / f64::from(height));
-                plan.width = (f64::from(width) * scale) as u32;
-                plan.height = (f64::from(height) * scale) as u32;
+                let natural_h = (u64::from(target) * u64::from(height)) / u64::from(width);
+                if u64::from(height) <= u64::from(width) * 3
+                    && natural_h > u64::from(MAX_COVER_HEIGHT)
+                {
+                    let max_h = (u64::from(target) * 4 / 3).max(u64::from(MAX_COVER_HEIGHT));
+                    let target_h = natural_h.min(max_h) as u32;
+                    plan.apply_crop(width, height, target, target_h);
+                } else {
+                    let scale = (f64::from(target) / f64::from(width))
+                        .min(f64::from(MAX_COVER_HEIGHT) / f64::from(height));
+                    plan.width = (f64::from(width) * scale) as u32;
+                    plan.height = (f64::from(height) * scale) as u32;
+                }
             }
             Thumbnail::Crop {
                 width: target_w,
                 height: target_h,
             } => {
-                let target_aspect = f64::from(target_w.max(1)) / f64::from(target_h.max(1));
-                let src_aspect = f64::from(width) / f64::from(height);
-                if src_aspect > target_aspect {
-                    let crop_w = (f64::from(height) * target_aspect)
-                        .round()
-                        .clamp(1.0, f64::from(width)) as u32;
-                    plan.left = (width - crop_w) / 2;
-                    plan.crop_width = crop_w;
-                } else {
-                    let crop_h = (f64::from(width) / target_aspect)
-                        .round()
-                        .clamp(1.0, f64::from(height)) as u32;
-                    plan.top = (height - crop_h) / 2;
-                    plan.crop_height = crop_h;
-                }
-                plan.width = target_w.max(1);
-                plan.height = target_h.max(1);
+                plan.apply_crop(width, height, target_w, target_h);
             }
         }
         plan.width = plan.width.max(1);
         plan.height = plan.height.max(1);
         Some(plan)
+    }
+
+    fn apply_crop(&mut self, width: u32, height: u32, target_w: u32, target_h: u32) {
+        let target_aspect = f64::from(target_w.max(1)) / f64::from(target_h.max(1));
+        let src_aspect = f64::from(width) / f64::from(height);
+        if src_aspect > target_aspect {
+            let crop_w = (f64::from(height) * target_aspect)
+                .round()
+                .clamp(1.0, f64::from(width)) as u32;
+            self.left = (width - crop_w) / 2;
+            self.crop_width = crop_w;
+        } else {
+            let crop_h = (f64::from(width) / target_aspect)
+                .round()
+                .clamp(1.0, f64::from(height)) as u32;
+            self.top = (height - crop_h) / 2;
+            self.crop_height = crop_h;
+        }
+        self.width = target_w.max(1);
+        self.height = target_h.max(1);
     }
 
     fn options(&self) -> ResizeOptions {
@@ -325,7 +342,7 @@ mod tests {
     #[test]
     fn thumbnail_plans_bound_extreme_aspect_ratios() {
         let cases = [
-            ((2160, 2880), Thumbnail::Cover { width: 704 }, (600, 800)),
+            ((2160, 2880), Thumbnail::Cover { width: 704 }, (704, 938)),
             (
                 (4000, 1),
                 Thumbnail::Grid {

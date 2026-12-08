@@ -14,6 +14,9 @@ Reliability release adding client-wide HTTP transport retry, multi-IP DNS failov
   - **Douyin Live Room Metadata & Offline Cover Recovery**: Parsed live streamer profile (`data.user` / `room.owner` nickname, UID, bio, multi-CDN avatar), live status (`直播中` / `未开播`), and viewer stats (`在线观看` / `累计观看`), and added best-effort `reflow/info` enrichment when `web/enter` omits cover images on offline rooms.
 - **Xiaohongshu Short-Link Optimization**
   - Reuses the `/discovery/item/<id>` HTML already fetched while following `xhslink` redirects when explore mode falls back to discovery mode, avoiding a redundant round-trip.
+- **Unified Platform-Agnostic Tag Handling & Portrait Video Card Layout**
+  - **First-Class `ParseResult::tags` & Automatic Deduplication**: Added `ParseResult::tags` and core-level tag normalization (`karta_core::data::tags`) to strip standalone tag-only lines and trailing `#tag` / `#tag#` runs across social platforms into unified tag pills, eliminating duplicate body/pill tags while preserving inline prose hashtags and avoiding false positives on URLs, `C#`/`F#`, Markdown headings, and forum posts. Xiaohongshu now decodes proprietary `#名称[话题]#` / `#名称[地点]#` markup into standard tags before core normalization, and Xiaoheihe, Bilibili live, and Hongguo emit structured `tags` directly.
+  - **Balanced Portrait Video Cards**: `SplitHero` now falls back to the vertical `Title -> Cover -> Text` stack when text is too sparse (`< 40%` of poster height) or overflows the right column, and standard portrait video covers fill the full card `content_width` up to a 3:4 frame (`704×938`) so edges align cleanly with the header, title, and tag row.
 
 ## Installation
 

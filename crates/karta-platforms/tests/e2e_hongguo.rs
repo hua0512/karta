@@ -156,10 +156,8 @@ async fn detail_page_builds_the_series_card() {
         .await;
 
     assert_eq!(result.title.as_deref(), Some("测试短剧"));
-    assert_eq!(
-        result.text.as_deref(),
-        Some("这是一个测试简介\n\n标签: 都市 / 逆袭")
-    );
+    assert_eq!(result.text.as_deref(), Some("这是一个测试简介"));
+    assert_eq!(result.tags, ["都市", "逆袭"]);
     assert_eq!(extra(&result, "episode_count"), Some("80"));
     assert_eq!(extra(&result, "accessible_episode_count"), Some("12"));
     let [Content::Image(cover)] = result.contents.as_slice() else {

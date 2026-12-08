@@ -49,12 +49,9 @@ async fn short_link_on_access_page_recovers_the_note_from_redirect_path() {
 
         assert_eq!(result.platform, Platform::Xiaohongshu);
         assert_eq!(result.title.as_deref(), Some("周末露营装备清单"));
-        assert_eq!(
-            result.text.as_deref(),
-            Some("第一次露营，记录一下装备 #露营[话题]#")
-        );
+        assert_eq!(result.text.as_deref(), Some("第一次露营，记录一下装备"));
         assert!(
-            matches!(result.contents.last(), Some(Content::Text(text)) if text == "第一次露营，记录一下装备 #露营[话题]#")
+            matches!(result.contents.last(), Some(Content::Text(text)) if text == "第一次露营，记录一下装备")
         );
         assert_eq!(
             result.author.as_ref().map(|a| a.name.as_str()),
@@ -73,10 +70,8 @@ async fn short_link_on_access_page_recovers_the_note_from_redirect_path() {
                 "https://sns-webpic-qc.xhscdn.com/default/stove.jpg",
             ]
         );
-        assert_eq!(
-            result.extra.get("标签").map(String::as_str),
-            Some("#露营 #户外")
-        );
+        assert_eq!(result.tags, ["露营", "户外"]);
+        assert!(!result.extra.contains_key("标签"));
         assert_eq!(result.extra.get("点赞").map(String::as_str), Some("1024"));
         assert_eq!(result.extra.get("IP属地").map(String::as_str), Some("浙江"));
 

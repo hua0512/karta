@@ -618,7 +618,8 @@ async fn live_room_uses_the_keyframe_and_the_anchor() {
     assert_eq!(author.uid.as_deref(), Some("12345678"));
     assert_eq!(extra(&result, "status"), Some("直播中"));
     assert_eq!(extra(&result, "area"), Some("虚拟主播 / 虚拟主播"));
-    assert_eq!(extra(&result, "tags"), Some("虚拟,直播"));
+    assert_eq!(result.tags, ["虚拟", "直播"]);
+    assert_eq!(extra(&result, "tags"), None);
     assert_eq!(
         only_image(&result).url.as_deref(),
         Some("https://i0.hdslb.com/bfs/live/test_keyframe.jpg")

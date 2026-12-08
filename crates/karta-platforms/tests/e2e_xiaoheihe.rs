@@ -85,6 +85,8 @@ async fn bbs_post_with_html_body_keeps_text_media_order() {
         ]
     );
 
+    assert_eq!(result.tags, ["攻略"]);
+    assert!(!result.extra.contains_key("标签"));
     assert_signed(&tree.last_request());
     fake.assert_no_unmatched();
 }

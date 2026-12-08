@@ -84,7 +84,8 @@ async fn tv_link_mid_is_converted_to_the_status_id() {
         .unwrap()
         .expect("weibo tv link matches");
 
-    assert_eq!(result.text.as_deref(), Some("今天的落日真美 #旅行日记#"));
+    assert_eq!(result.text.as_deref(), Some("今天的落日真美"));
+    assert_eq!(result.tags, ["旅行日记"]);
     let Some(Content::Video(video)) = result.contents.first() else {
         panic!("video status: {:?}", result.contents);
     };

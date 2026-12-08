@@ -36,19 +36,46 @@ impl TextRenderer {
         parts.join(" ")
     }
 
-    /// Format extra info
+    /// Format extra info (including structured tags and legacy `标签`/`tags` entries)
     fn format_extra(&self, result: &ParseResult) -> Option<String> {
-        if result.extra.is_empty() {
+        if result.tags.is_empty() && result.extra.is_empty() {
             return None;
+        }
+
+        let mut tags: Vec<String> = Vec::new();
+        for tag in &result.tags {
+            let cleaned = crate::data::tags::normalize_tag_name(tag);
+            if !cleaned.is_empty() && !tags.iter().any(|existing| existing == cleaned) {
+                tags.push(cleaned.to_owned());
+            }
         }
 
         let mut fields: Vec<_> = result.extra.iter().collect();
         fields.sort_by_key(|(k, _)| *k);
 
-        let parts: Vec<String> = fields
-            .into_iter()
-            .filter_map(|(k, v)| super::extra::format_extra_entry(k, v, ": "))
-            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        for (k, v) in fields {
+            if matches!(k.as_str(), "标签" | "tags") {
+                for parsed in crate::data::tags::parse_tag_list(v) {
+                    if !tags.iter().any(|existing| existing == &parsed) {
+                        tags.push(parsed);
+                    }
+                }
+                continue;
+            }
+            if let Some(formatted) = super::extra::format_extra_entry(k, v, ": ") {
+                parts.push(formatted);
+            }
+        }
+
+        if !tags.is_empty() {
+            let formatted_tags = tags
+                .iter()
+                .map(|tag| format!("#{tag}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            parts.push(format!("标签: {formatted_tags}"));
+        }
 
         (!parts.is_empty()).then(|| parts.join(" | "))
     }

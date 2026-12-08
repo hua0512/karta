@@ -11,6 +11,7 @@ use karta_core::error::{ParserError, Result};
 use karta_core::http;
 use karta_core::parser::{MatchResult, Parser, RegisteredPattern};
 
+mod caption;
 mod patterns;
 mod result;
 mod state;

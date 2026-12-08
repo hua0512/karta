@@ -231,6 +231,7 @@ async fn main() -> anyhow::Result<()> {
                 "url": a.url,
                 "description": a.description,
             })),
+            "tags": result.tags.clone(),
             "extra": result.extra.clone(),
             "contents": json_content_summary(&result),
         });
@@ -297,6 +298,10 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(ts) = result.formatted_time() {
         println!("Time: {ts}");
+    }
+    if !result.tags.is_empty() {
+        let formatted: Vec<String> = result.tags.iter().map(|t| format!("#{t}")).collect();
+        println!("Tags: {}", formatted.join(" "));
     }
     if !result.extra.is_empty() {
         println!("Extra:");

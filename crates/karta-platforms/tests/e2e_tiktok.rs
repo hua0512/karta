@@ -42,8 +42,9 @@ async fn short_link_resolves_to_the_universal_data_page() {
     );
     assert_eq!(
         result.title.as_deref(),
-        Some("This is a test TikTok video description #fyp #viral")
+        Some("This is a test TikTok video description")
     );
+    assert_eq!(result.tags, ["fyp", "viral"]);
     assert_eq!(result.timestamp, Some(1_704_067_200));
     assert_eq!(
         result.author.as_ref().map(|a| a.name.as_str()),

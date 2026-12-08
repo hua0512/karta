@@ -21,6 +21,10 @@ pub fn local_post(path: &Path) -> anyhow::Result<ParseResult> {
     result.title = value["title"].as_str().map(str::to_owned);
     result.text = value["text"].as_str().map(str::to_owned);
     result.timestamp = value["timestamp"].as_i64();
+    if let Some(tags) = value.get("tags") {
+        let tags: Vec<String> = serde_json::from_value(tags.clone())?;
+        result = result.with_tags(tags);
+    }
     if let Some(extra) = value.get("extra") {
         result.extra = serde_json::from_value(extra.clone())?;
     }
@@ -52,5 +56,6 @@ pub fn local_post(path: &Path) -> anyhow::Result<ParseResult> {
         result.contents.push(content);
     }
     anyhow::ensure!(!result.contents.is_empty(), "fixture must contain media");
+    result.normalize_tags();
     Ok(result)
 }

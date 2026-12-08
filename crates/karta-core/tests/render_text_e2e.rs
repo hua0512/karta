@@ -450,3 +450,22 @@ async fn text_render_falls_back_to_backup_image_and_audio_urls() {
     assert_eq!((img_backup.hits(), audio_backup.hits()), (1, 1));
     fake.assert_no_unmatched();
 }
+
+#[tokio::test]
+async fn text_render_formats_first_class_tags_and_dedupes_legacy_extra() {
+    let fake = FakeUpstream::start().await;
+    let app = text_app(json!({ "append_url": false }));
+    let result = ParseResult::new(Platform::Xiaohongshu)
+        .with_title("海缸日常")
+        .with_tags(["海缸", "2026 vlog"])
+        .with_extra("标签", "#海缸 #海参")
+        .with_extra("点赞", "100");
+    let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
+
+    let outputs = engine.render(&result).await.unwrap();
+    assert_eq!(
+        describe_outputs(&outputs, app.data_path()),
+        ["text [小红书] | 海缸日常\n点赞: 100 | 标签: #海缸 #2026 vlog #海参"]
+    );
+    fake.assert_no_unmatched();
+}

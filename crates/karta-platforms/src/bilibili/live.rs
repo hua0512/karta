@@ -146,7 +146,9 @@ fn build_live_result(room: &LiveRoomInfo, anchor: Option<&LiveAnchorInfo>) -> Pa
     }
 
     if let Some(tags) = room.tags.as_deref().filter(|tags| !tags.is_empty()) {
-        result.add_extra("tags", tags);
+        for tag in karta_core::data::tags::parse_tag_list(tags) {
+            result.add_tag(tag);
+        }
     }
 
     result.add_content(Content::Image(

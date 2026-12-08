@@ -1,5 +1,6 @@
 pub mod media;
 pub mod result;
+pub mod tags;
 
 pub use media::*;
 pub use result::*;

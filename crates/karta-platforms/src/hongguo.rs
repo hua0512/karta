@@ -183,19 +183,12 @@ impl HongguoParser {
             result = result.with_title(name);
         }
 
-        // Compose the body text from intro plus (optionally) the tag list.
-        let mut text_parts: Vec<String> = Vec::new();
         if let Some(intro) = intro
             && !intro.is_empty()
         {
-            text_parts.push(intro.to_string());
+            result = result.with_text(intro);
         }
-        if !tags.is_empty() {
-            text_parts.push(format!("标签: {}", tags.join(" / ")));
-        }
-        if !text_parts.is_empty() {
-            result = result.with_text(text_parts.join("\n\n"));
-        }
+        result = result.with_tags(tags);
 
         // A cover image makes this render as a 图文 card.
         if let Some(cover) = cover {

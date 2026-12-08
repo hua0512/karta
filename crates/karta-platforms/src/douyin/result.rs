@@ -1,4 +1,5 @@
 use karta_core::Platform;
+use karta_core::data::tags::{StripOutcome, strip_text_tags};
 use karta_core::data::{AudioContent, Author, Content, ImageContent, ParseResult, VideoContent};
 
 use super::api::{
@@ -270,10 +271,24 @@ fn assemble_post_result(
     author: Author,
     contents: Vec<Content>,
 ) -> ParseResult {
-    let (title, text) = split_desc(desc);
+    // Strip standalone/trailing hashtags before `split_desc` so a single-line
+    // caption followed by `\n#tag` stays body text instead of being promoted to
+    // a headline, and a leading `#tag\n标题\n正文` line still splits its title.
+    let (cleaned_desc, extracted_tags): (Option<std::borrow::Cow<'_, str>>, Vec<&str>) =
+        match strip_text_tags(desc, &[], true, true) {
+            StripOutcome::Unchanged => (Some(std::borrow::Cow::Borrowed(desc)), Vec::new()),
+            StripOutcome::Stripped { cleaned, tags } => {
+                (cleaned.map(std::borrow::Cow::Owned), tags)
+            }
+        };
+    let (title, text) = cleaned_desc
+        .as_deref()
+        .map(split_desc)
+        .unwrap_or((None, None));
     let mut result = ParseResult::new(Platform::Douyin)
         .with_author(author)
-        .with_contents(contents);
+        .with_contents(contents)
+        .with_tags(extracted_tags);
     // A missing or zero create_time stays unknown rather than becoming 1970.
     if let Some(create_time) = create_time.filter(|&ts| ts > 0) {
         result = result.with_timestamp(create_time);
@@ -731,5 +746,28 @@ mod tests {
                 "https://sf11.douyinstatic.com/bgm.mp3",
             ]
         );
+    }
+
+    #[test]
+    fn assemble_post_strips_hashtag_lines_before_headline_split() {
+        let single = assemble_post_result(
+            "测试视频描述\n#抖音 #搞笑",
+            None,
+            Author::new("作者"),
+            Vec::new(),
+        );
+        assert_eq!(single.title, None);
+        assert_eq!(single.text.as_deref(), Some("测试视频描述"));
+        assert_eq!(single.tags, vec!["抖音", "搞笑"]);
+
+        let leading = assemble_post_result(
+            "#抖音\n标题行\n正文内容",
+            None,
+            Author::new("作者"),
+            Vec::new(),
+        );
+        assert_eq!(leading.title.as_deref(), Some("标题行"));
+        assert_eq!(leading.text.as_deref(), Some("正文内容"));
+        assert_eq!(leading.tags, vec!["抖音"]);
     }
 }

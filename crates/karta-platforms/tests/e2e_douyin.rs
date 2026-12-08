@@ -138,11 +138,8 @@ async fn video_link_uses_the_anonymous_detail_api_and_probes_the_cdn_ratio() {
 
         // A single-line caption is body text, not a title.
         assert_eq!(result.title, None, "{input}");
-        assert_eq!(
-            result.text.as_deref(),
-            Some("测试视频描述 #抖音"),
-            "{input}"
-        );
+        assert_eq!(result.text.as_deref(), Some("测试视频描述"), "{input}");
+        assert_eq!(result.tags, ["抖音"], "{input}");
         assert_eq!(result.timestamp, Some(1704067200), "{input}");
         let author = result.author.as_ref().expect("author");
         assert_eq!(author.name, "测试作者");
@@ -198,7 +195,8 @@ async fn cookie_signs_the_detail_request() {
         .parse(&format!("https://www.douyin.com/video/{VIDEO_ID}"))
         .await;
 
-    assert_eq!(result.text.as_deref(), Some("测试视频描述 #抖音"));
+    assert_eq!(result.text.as_deref(), Some("测试视频描述"));
+    assert_eq!(result.tags, ["抖音"]);
     let request = detail.last_request();
     assert_eq!(request.header("cookie"), Some(COOKIE));
     assert_eq!(request.header("referer"), Some("https://www.douyin.com/"));
@@ -579,6 +577,7 @@ async fn article_share_token_resolves_through_the_carrier() {
     assert_eq!(author.uid.as_deref(), Some("867969968655273"));
     assert_eq!(author.description.as_deref(), Some("还好你来了."));
     assert_eq!(extra(&result, "类型"), Some("文章"));
+    assert_eq!(result.tags, ["双向暗恋"]);
     // The placeholder video of an article envelope never leaks through.
     assert!(
         !result

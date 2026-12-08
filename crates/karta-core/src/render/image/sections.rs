@@ -60,16 +60,9 @@ fn calculate_sections_with(
         .iter()
         .any(|c| matches!(c, Content::Video(_)));
     if !is_repost
-        && let Some((hero, consumed_text)) =
-            calculate_split_hero_section(result, content_width, fonts, has_video)
+        && let Some(hero) = calculate_split_hero_section(result, content_width, fonts, has_video)
     {
         sections.push(SectionData::SplitHero(hero));
-        if !consumed_text
-            && let Some(text) = &result.text
-            && let Some(text_section) = calculate_text_section(text, content_width, fonts)
-        {
-            sections.push(SectionData::Text(text_section));
-        }
     } else {
         // 2. Title section
         if let Some(title) = &result.title
@@ -121,10 +114,15 @@ fn calculate_sections_with(
         }
     }
 
-    // 7. Extra info section
-    if !result.extra.is_empty()
-        && let Some(extra_section) =
-            super::metadata::layout(&result.extra, content_width, &fonts.extra, &fonts.tag)
+    // 7. Extra info section (tag pills + metrics + details)
+    if (!result.tags.is_empty() || !result.extra.is_empty())
+        && let Some(extra_section) = super::metadata::layout(
+            &result.tags,
+            &result.extra,
+            content_width,
+            &fonts.extra,
+            &fonts.tag,
+        )
     {
         sections.push(SectionData::Extra(extra_section));
     }
@@ -294,18 +292,26 @@ fn calculate_cover_section(
 /// Calculate split portrait hero for vertical video/dynamic covers (e.g. 9:16 Douyin/TikTok).
 ///
 /// Decodes the cover directly at poster size (256px wide) after a header-only dimension probe,
-/// saving ~75% decode/resize work while eliminating awkward side gutters.
+/// saving ~75% decode/resize work while eliminating awkward side gutters. Activates only when
+/// `title` + `text` fill the right column cleanly (`40%` of poster height up to `poster_h + 90`),
+/// falling back to the vertical `Title -> Cover -> Text` stack for both sparse and long-essay posts.
 fn calculate_split_hero_section(
     result: &ParseResult,
     content_width: u32,
     fonts: &FontSet,
     has_video: bool,
-) -> Option<(SplitHeroSectionData, bool)> {
+) -> Option<SplitHeroSectionData> {
     const POSTER_WIDTH: u32 = 256;
     const COLUMN_GAP: u32 = 24;
     const TITLE_TEXT_GAP: u32 = 14;
 
     if content_width < POSTER_WIDTH + COLUMN_GAP + 240 {
+        return None;
+    }
+
+    let has_title = result.title.as_deref().is_some_and(|s| !s.is_empty());
+    let has_text = result.text.as_deref().is_some_and(|s| !s.is_empty());
+    if !has_title && !has_text {
         return None;
     }
 
@@ -318,12 +324,6 @@ fn calculate_split_hero_section(
     let (src_w, src_h) = super::processing::probe_dimensions(std::path::Path::new(cover_ref))?;
     // Trigger split layout only for noticeably portrait covers (aspect height/width > 1.15).
     if src_w == 0 || u64::from(src_h) * 100 <= u64::from(src_w) * 115 {
-        return None;
-    }
-
-    let has_title = result.title.as_deref().is_some_and(|s| !s.is_empty());
-    let has_text = result.text.as_deref().is_some_and(|s| !s.is_empty());
-    if !has_title && !has_text {
         return None;
     }
 
@@ -340,7 +340,7 @@ fn calculate_split_hero_section(
         .filter(|s| !s.is_empty())
         .map(|t| wrap_text(t, info_width, title_font))
         .unwrap_or_default();
-    let candidate_text = result
+    let text_lines = result
         .text
         .as_deref()
         .filter(|s| !s.is_empty())
@@ -348,40 +348,23 @@ fn calculate_split_hero_section(
         .unwrap_or_default();
 
     let title_h = title_lines.len() as u32 * title_font.line_height;
-    // Caption-in-title platforms (TikTok, Kuaishou) can pack huge walls of text into `title`;
-    // fall back to full-width stacking instead of a tall narrow right column next to the poster.
-    if title_h > poster_h + 90 {
-        return None;
-    }
-
-    let text_h = candidate_text.len() as u32 * text_font.line_height;
-    let gap = if !title_lines.is_empty() && !candidate_text.is_empty() {
+    let text_h = text_lines.len() as u32 * text_font.line_height;
+    let gap = if !title_lines.is_empty() && !text_lines.is_empty() {
         TITLE_TEXT_GAP
     } else {
         0
     };
+    let right_h = title_h + gap + text_h;
 
-    let (text_lines, consumed_text) = if candidate_text.is_empty() {
-        (Vec::new(), true)
-    } else if title_h + gap + text_h <= poster_h + 90 {
-        (candidate_text, true)
-    } else if !title_lines.is_empty() {
-        // Long essay body flows cleanly full-width below while title pairs beside the poster.
-        (Vec::new(), false)
-    } else {
-        // No title and very long body: keep standard full-width stack.
+    // Sparse right columns leave most of the area beside the poster empty, while
+    // long essays or caption-in-title walls overflow the narrow column; both fall
+    // back to the cleaner vertical Title -> Cover -> Text stack.
+    if right_h * 5 < poster_h * 2 || right_h > poster_h + 90 {
         return None;
-    };
+    }
 
     let cover_img =
         load_cropped_image(std::path::Path::new(cover_ref), POSTER_WIDTH, poster_h, 16)?;
-    let right_h = title_h
-        + if !title_lines.is_empty() && !text_lines.is_empty() {
-            TITLE_TEXT_GAP
-        } else {
-            0
-        }
-        + text_lines.len() as u32 * text_font.line_height;
 
     let cover = CoverSectionData {
         height: cover_img.height(),
@@ -394,16 +377,13 @@ fn calculate_split_hero_section(
             .and_then(|v| v.display_duration()),
     };
 
-    Some((
-        SplitHeroSectionData {
-            height: poster_h.max(right_h),
-            cover,
-            title_lines,
-            text_lines,
-            text_x_offset: POSTER_WIDTH + COLUMN_GAP,
-        },
-        consumed_text,
-    ))
+    Some(SplitHeroSectionData {
+        height: poster_h.max(right_h),
+        cover,
+        title_lines,
+        text_lines,
+        text_x_offset: POSTER_WIDTH + COLUMN_GAP,
+    })
 }
 
 /// Adaptive hole-free Bento tile geometry `(x, y, width, height)` for 2..=9 images.
@@ -690,6 +670,74 @@ mod tests {
             assert_eq!(rects.len(), count);
             let max_right = rects.iter().map(|(x, _, w, _)| x + w).max().unwrap();
             assert_eq!(max_right, 704, "count={count}");
+        }
+    }
+
+    #[test]
+    fn split_hero_falls_back_to_vertical_stack_for_sparse_text() {
+        use crate::constants::Platform;
+        use crate::data::VideoContent;
+        use crate::render::image::font::Font;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cover_path = dir.path().join("portrait.png");
+        RgbaImage::from_pixel(300, 400, image::Rgba([40, 80, 120, 255]))
+            .save(&cover_path)
+            .unwrap();
+
+        let font = Font::new(
+            include_bytes!("../../../../../resources/fonts/HYSongYunLangHeiW-1.ttf").as_slice(),
+        )
+        .expect("embedded font");
+        let fonts = FontSet::new(font);
+
+        let sparse = ParseResult::new(Platform::Xiaohongshu)
+            .with_title("代入其他鱼很绝望了，但这把哨兵鱼也冤得很")
+            .with_content(Content::Video(
+                VideoContent::new().with_cover(cover_path.to_string_lossy().to_string()),
+            ));
+        assert!(
+            calculate_split_hero_section(&sparse, 704, &fonts, true).is_none(),
+            "short title without body should stack vertically instead of leaving empty space"
+        );
+
+        let balanced = sparse.clone().with_text(
+            "这条视频记录了海缸里哨兵鱼和海参日常相处的离谱瞬间，看完真的忍不住替其他鱼感到绝望。",
+        );
+        assert!(
+            calculate_split_hero_section(&balanced, 704, &fonts, true).is_some(),
+            "title paired with substantial body text should still use SplitHero"
+        );
+
+        let long_essay =
+            sparse.with_text("这是一段很长的正文用来测试超出海报高度上限时的回退逻辑。".repeat(12));
+        assert!(
+            calculate_split_hero_section(&long_essay, 704, &fonts, true).is_none(),
+            "long essay body should fall back to vertical stack cleanly"
+        );
+    }
+
+    #[test]
+    fn portrait_cover_fills_content_width_up_to_three_by_four() {
+        use crate::constants::Platform;
+        use crate::data::VideoContent;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, (w, h), expected) in [
+            ("three_four.png", (300, 400), (704, 938)),
+            ("nine_sixteen.png", (270, 480), (704, 938)),
+            ("four_five.png", (400, 500), (704, 880)),
+            ("landscape.png", (480, 270), (704, 396)),
+        ] {
+            let path = dir.path().join(name);
+            RgbaImage::from_pixel(w, h, image::Rgba([40, 80, 120, 255]))
+                .save(&path)
+                .unwrap();
+            let post = ParseResult::new(Platform::Xiaohongshu).with_content(Content::Video(
+                VideoContent::new().with_cover(path.to_string_lossy().to_string()),
+            ));
+            let cover = calculate_cover_section(&post, 704, true).expect("cover section");
+            assert_eq!(cover.cover_img.dimensions(), expected, "{name}");
         }
     }
 }

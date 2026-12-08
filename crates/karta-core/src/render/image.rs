@@ -238,6 +238,9 @@ fn collect_card_texts(result: &ParseResult, texts: &mut Vec<String>) {
     if let Some(text) = &result.text {
         texts.push(text.clone());
     }
+    for tag in &result.tags {
+        texts.push(tag.clone());
+    }
     for (key, value) in &result.extra {
         if super::extra::is_hidden_key(key)
             || (key == "stats" && metadata::parses_as_metrics(value))

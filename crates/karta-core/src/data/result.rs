@@ -97,6 +97,9 @@ pub struct ParseResult {
     pub url: Option<String>,
     /// Media contents (videos, images, audio)
     pub contents: Vec<Content>,
+    /// Normalized topic/hashtag names (without a leading `#`), deduplicated in display order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// Extra metadata
     pub extra: HashMap<String, String>,
     /// Reposted/quoted content
@@ -114,6 +117,7 @@ impl ParseResult {
             timestamp: None,
             url: None,
             contents: Vec::new(),
+            tags: Vec::new(),
             extra: HashMap::new(),
             repost: None,
         }
@@ -154,6 +158,13 @@ impl ParseResult {
         self
     }
 
+    pub fn with_tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        for tag in tags {
+            self.add_tag(tag);
+        }
+        self
+    }
+
     pub fn with_extra(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra.insert(key.into(), value.into());
         self
@@ -167,6 +178,26 @@ impl ParseResult {
     /// Add a content item
     pub fn add_content(&mut self, content: Content) {
         self.contents.push(content);
+    }
+
+    /// Add a normalized topic/hashtag (leading `#` and surrounding whitespace
+    /// are stripped, duplicates are ignored preserving first-seen order).
+    pub fn add_tag(&mut self, tag: impl Into<String>) {
+        let raw = tag.into();
+        let cleaned = super::tags::normalize_tag_name(&raw);
+        if cleaned.is_empty() || self.tags.iter().any(|existing| existing == cleaned) {
+            return;
+        }
+        if cleaned.len() == raw.len() {
+            self.tags.push(raw);
+        } else {
+            self.tags.push(cleaned.to_owned());
+        }
+    }
+
+    /// Normalize tags across `extra`, `title`, `text`, `contents`, and `repost`.
+    pub fn normalize_tags(&mut self) {
+        super::tags::normalize_result_tags(self);
     }
 
     /// Add extra metadata
