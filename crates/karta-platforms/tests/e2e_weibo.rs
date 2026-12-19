@@ -103,6 +103,77 @@ async fn tv_link_mid_is_converted_to_the_status_id() {
 }
 
 #[tokio::test]
+async fn status_video_supports_object_page_pic_and_page_info_urls() {
+    let fake = FakeUpstream::start().await;
+    let status = fake
+        .route("m.weibo.cn", "GET", "/statuses/show?id=5377763410444352")
+        .reply(Reply::ok().json(&json!({
+            "ok": 1,
+            "data": {
+                "text": "<a href=\"https://m.weibo.cn/search\">#测试话题#</a> 调查细节公布",
+                "created_at": "Sat Dec 19 09:02:53 +0800 2026",
+                "user": {
+                    "screen_name": "新闻账号",
+                    "profile_image_url": "https://tvax1.sinaimg.cn/crop/news.jpg"
+                },
+                "page_info": {
+                    "type": "video",
+                    "page_pic": {
+                        "width": "2520",
+                        "pid": "002TLsr9ly1ik5xwhwthkj61y013db2902",
+                        "url": "https://wx1.sinaimg.cn/orj480/002TLsr9ly1ik5xwhwthkj61y013db2902.jpg",
+                        "height": "1417"
+                    },
+                    "media_info": {
+                        "stream_url": "https://f.video.weibocdn.com/stream_480p.mp4",
+                        "stream_url_hd": "https://f.video.weibocdn.com/stream_480p.mp4",
+                        "duration": 113.452
+                    },
+                    "urls": {
+                        "mp4_720p_mp4": "https://f.video.weibocdn.com/video_720p.mp4",
+                        "mp4_hd_mp4": "https://f.video.weibocdn.com/stream_480p.mp4",
+                        "mp4_ld_mp4": "https://f.video.weibocdn.com/stream_480p.mp4"
+                    }
+                }
+            }
+        })));
+    let (_app, engine) = engine(&fake);
+
+    let result = engine
+        .parse("https://m.weibo.cn/detail/5377763410444352")
+        .await
+        .unwrap()
+        .expect("weibo detail link matches");
+
+    assert_eq!(result.platform, Platform::Weibo);
+    assert_eq!(
+        result.author.as_ref().map(|a| a.name.as_str()),
+        Some("新闻账号")
+    );
+    let Some(Content::Video(video)) = result.contents.first() else {
+        panic!("video status: {:?}", result.contents);
+    };
+    assert_eq!(
+        video.url.as_deref(),
+        Some("https://f.video.weibocdn.com/video_720p.mp4")
+    );
+    assert_eq!(
+        video.url_candidates(),
+        vec![
+            "https://f.video.weibocdn.com/video_720p.mp4",
+            "https://f.video.weibocdn.com/stream_480p.mp4",
+        ]
+    );
+    assert_eq!(
+        video.cover.as_deref(),
+        Some("https://wx1.sinaimg.cn/orj480/002TLsr9ly1ik5xwhwthkj61y013db2902.jpg")
+    );
+    assert_eq!(video.duration, Some(113));
+    assert_eq!(status.hits(), 1);
+    fake.assert_no_unmatched();
+}
+
+#[tokio::test]
 async fn fid_video_posts_the_play_info_component_form() {
     let fake = FakeUpstream::start().await;
     let component = fake

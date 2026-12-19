@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
@@ -32,7 +32,10 @@ pub(super) struct PageInfo {
     #[serde(rename = "type")]
     pub(super) page_type: Option<String>,
     pub(super) media_info: Option<MediaInfo>,
+    #[serde(default, deserialize_with = "deserialize_opt_page_pic")]
     pub(super) page_pic: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_map")]
+    pub(super) urls: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,7 +104,8 @@ pub(super) struct FidPlayInfo {
     pub(super) duration_time: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_opt_duration_secs")]
     pub(super) duration: Option<u64>,
-    pub(super) urls: Option<HashMap<String, String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_map")]
+    pub(super) urls: Option<BTreeMap<String, String>>,
     pub(super) reward: Option<FidReward>,
 }
 
@@ -116,6 +120,57 @@ pub(super) struct FidUser {
     pub(super) screen_name: Option<String>,
     pub(super) profile_image_url: Option<String>,
     pub(super) description: Option<String>,
+}
+
+/// Deserialize Weibo `page_info.page_pic`, which may be either a plain image
+/// URL string or an object containing a `url` field (e.g. `{ "url": "...", "width": ... }`).
+/// Unrecognized or blank values become `None` instead of failing the whole response.
+fn deserialize_opt_page_pic<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(parse_page_pic_value))
+}
+
+fn parse_page_pic_value(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(raw) => non_empty_trimmed(raw),
+        serde_json::Value::Object(map) => map
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .and_then(non_empty_trimmed),
+        _ => None,
+    }
+}
+
+/// Deserialize a map of string values (such as Weibo `urls` maps), ignoring
+/// null/blank/non-string entries or unexpected container shapes (such as `[]`).
+fn deserialize_opt_string_map<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Object(map)) = value else {
+        return Ok(None);
+    };
+
+    let entries: BTreeMap<String, String> = map
+        .into_iter()
+        .filter_map(|(key, val)| {
+            let url = val.as_str().and_then(non_empty_trimmed)?;
+            Some((key, url))
+        })
+        .collect();
+
+    Ok((!entries.is_empty()).then_some(entries))
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Deserialize a video duration field that Weibo may return as seconds
@@ -232,6 +287,54 @@ mod tests {
                 serde_json::from_str(invalid).expect("unexpected duration shape must not fail");
             assert_eq!(parsed.duration, None, "{invalid}");
             assert_eq!(parsed.duration_time, None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn page_info_deserializes_variant_and_malformed_fields() {
+        let parsed: PageInfo = serde_json::from_str(
+            r#"{
+                "page_pic": { "url": "https://wx1.sinaimg.cn/orj480/cover.jpg" },
+                "urls": {
+                    "mp4_720p_mp4": "  https://f.video.weibocdn.com/720p.mp4  ",
+                    "mp4_ld_mp4": null,
+                    "empty": "   ",
+                    "bad": 123
+                }
+            }"#,
+        )
+        .expect("object page_pic with mixed urls");
+        assert_eq!(
+            parsed.page_pic.as_deref(),
+            Some("https://wx1.sinaimg.cn/orj480/cover.jpg")
+        );
+        assert_eq!(
+            parsed.urls,
+            Some(BTreeMap::from([(
+                "mp4_720p_mp4".to_string(),
+                "https://f.video.weibocdn.com/720p.mp4".to_string(),
+            )]))
+        );
+
+        let string_pic: PageInfo =
+            serde_json::from_str(r#"{"page_pic": "https://wx1.sinaimg.cn/orj480/str.jpg"}"#)
+                .expect("string page_pic");
+        assert_eq!(
+            string_pic.page_pic.as_deref(),
+            Some("https://wx1.sinaimg.cn/orj480/str.jpg")
+        );
+
+        for invalid in [
+            r#"{"page_pic": "", "urls": []}"#,
+            r#"{"page_pic": {}, "urls": {}}"#,
+            r#"{"page_pic": {"url": "  "}, "urls": {"a": ""}}"#,
+            r#"{"page_pic": [], "urls": "not-a-map"}"#,
+            r#"{"page_pic": 42, "urls": null}"#,
+        ] {
+            let parsed: PageInfo =
+                serde_json::from_str(invalid).expect("unexpected page_info shape must not fail");
+            assert_eq!(parsed.page_pic, None, "{invalid}");
+            assert_eq!(parsed.urls, None, "{invalid}");
         }
     }
 }
