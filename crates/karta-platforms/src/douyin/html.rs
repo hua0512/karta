@@ -1,6 +1,5 @@
-use std::time::Duration;
-
 use karta_core::data::ParseResult;
+use karta_core::deadline;
 use karta_core::error::{ParserError, Result};
 use karta_core::extract;
 use karta_core::http;
@@ -10,7 +9,11 @@ use super::api::{RouterData, SlidesResponse};
 use super::filters::DetailErrors;
 use super::live::ttwid_from_set_cookies;
 use super::result::{build_router_item_result, build_slide_result};
-use super::{DouyinParser, detail_attempt};
+use super::{ContentKind, DouyinParser, total_stages};
+
+/// Stages of [`DouyinParser::parse_video_html`]: the ttwid registration and
+/// the four pages that may carry an item.
+pub(super) const STAGES: u32 = 5;
 
 /// Anonymous ttwid registration (raises share-page SSR success rate).
 const API_TTWID_REGISTER: &str = "https://ttwid.bytedance.com/ttwid/union/register/";
@@ -21,25 +24,21 @@ const API_SLIDES_INFO: &str = "https://www.iesdouyin.com/web/api/v2/aweme/slides
 /// Anonymous ttwid registration payload.
 const TTWID_REGISTER_PAYLOAD: &str = r#"{"aid":1768,"union":true,"needFid":false,"region":"cn","cbUrlProtocol":"https","service":"www.ixigua.com","migrate_info":{"ticket":"","source":"node"}}"#;
 
-/// Anonymous ttwid shared by all share-page requests for the process
-/// lifetime. Registration failures are not cached, so later parses retry.
-static ANONYMOUS_TTWID: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-
 impl DouyinParser {
     // -----------------------------------------------------------------------
     // Anonymous ttwid registration
     // -----------------------------------------------------------------------
 
-    /// Return the process-wide anonymous ttwid, registering it on first use.
+    /// Return the anonymous ttwid, registering it on first use.
     ///
     /// Returns `None` (and logs) when registration fails so the share-page
     /// request falls back to cookie-less fetching.
-    async fn anonymous_ttwid(&self) -> Option<String> {
-        match ANONYMOUS_TTWID
-            .get_or_try_init(|| self.register_anonymous_ttwid())
-            .await
-        {
-            Ok(ttwid) => Some(ttwid.clone()),
+    async fn anonymous_ttwid(&self, stages_left: u32) -> Option<&str> {
+        let registration = self
+            .anonymous_ttwid
+            .get_or_try_init(|| self.register_anonymous_ttwid());
+        match deadline::stage(stages_left, registration).await {
+            Ok(ttwid) => Some(ttwid),
             Err(e) => {
                 tracing::warn!("Douyin: anonymous ttwid registration failed: {}", e);
                 None
@@ -85,18 +84,18 @@ impl DouyinParser {
     // Fallback: HTML scraping
     // -----------------------------------------------------------------------
 
+    /// `stages_left` counts [`STAGES`] and the stages of later sources.
     pub(super) async fn parse_video_html(
         &self,
         video_id: &str,
+        stages_left: u32,
         errors: &mut DetailErrors,
     ) -> Result<ParseResult> {
-        // Without a configured cookie the share pages often serve an empty
-        // shell; an anonymous ttwid raises the SSR success rate.
-        let ttwid = if self.cookie.is_none() {
-            self.anonymous_ttwid().await
-        } else {
-            None
-        };
+        // Without a cookie the share pages may serve an empty shell; an
+        // anonymous ttwid raises the SSR success rate. The configured cookie
+        // stays out: the detail API refused it before this is tried, and
+        // iesdouyin.com is another site.
+        let ttwid = self.anonymous_ttwid(stages_left).await;
 
         let urls = [
             format!("https://m.douyin.com/share/video/{}", video_id),
@@ -106,11 +105,9 @@ impl DouyinParser {
         ];
 
         let mut last_err: Option<ParserError> = None;
-        for url in &urls {
-            match self
-                .try_parse_video_html(url, video_id, ttwid.as_deref(), errors)
-                .await
-            {
+        for (url, stages_left) in urls.iter().zip((1..stages_left).rev()) {
+            let page = self.try_parse_video_html(url, video_id, ttwid, errors);
+            match deadline::stage(stages_left, page).await {
                 Ok(result) => return Ok(result),
                 Err(e) => {
                     tracing::warn!("Douyin HTML scraping failed for {}: {}", url, e);
@@ -140,13 +137,8 @@ impl DouyinParser {
             headers.insert("cookie", value);
         }
 
-        let mut request = client.get(url).headers(headers);
-        if self.mobile.is_some() {
-            request = request.timeout(Duration::from_secs(4));
-        }
-        let response = request.send().await?;
-
-        let html = response.text().await?;
+        let response = client.get(url).headers(headers).send().await?;
+        let html = http::checked_text(response).await?;
 
         // Extract _ROUTER_DATA from HTML
         let matched = extract::extract_json_after(&html, "window._ROUTER_DATA")
@@ -192,9 +184,13 @@ impl DouyinParser {
     // -----------------------------------------------------------------------
 
     pub(super) async fn parse_slides_with_fallback(&self, item_id: &str) -> Result<ParseResult> {
-        match detail_attempt(self.parse_slides(item_id), self.mobile.as_ref().map(|_| 8)).await {
-            Ok(result) if !result.contents.is_empty() => Ok(result),
-            _ => self.parse_content(item_id).await,
+        let stages_left = 1 + total_stages(&self.sources(ContentKind::Post));
+        match deadline::stage(stages_left, self.parse_slides(item_id)).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                tracing::warn!(item_id, %error, "Douyin slides API failed, trying it as a post");
+                self.parse_content(item_id, ContentKind::Post).await
+            }
         }
     }
 
@@ -211,13 +207,21 @@ impl DouyinParser {
             .send()
             .await?;
 
-        let slides_data: SlidesResponse = response.json().await?;
+        let slides_data: SlidesResponse = http::checked_json(response).await?;
 
         let detail = slides_data
             .aweme_details
             .and_then(|v| v.into_iter().next())
             .ok_or_else(|| ParserError::ContentNotFound("Slides data not found".to_string()))?;
 
-        Ok(build_slide_result(&detail))
+        let result = build_slide_result(&detail);
+        if result.contents.is_empty() {
+            return Err(ParserError::ContentNotFound(
+                "Slides data has no media".into(),
+            ));
+        }
+        Ok(result.with_url(format!(
+            "https://www.iesdouyin.com/share/slides/{video_id}/"
+        )))
     }
 }

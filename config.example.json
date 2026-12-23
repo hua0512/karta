@@ -13,6 +13,7 @@
   "wechat_channel_cookie": null,
 
   "proxy": null,
+  "allow_private_addresses": false,
   "max_size": 90,
   "duration_maximum": 480,
 
@@ -21,6 +22,7 @@
   "image_theme_mode": "auto",
   "disabled_platforms": [],
   "cache_size": 50,
+  "cache_max_size": 2048,
   "download_media": true,
   "download_concurrency": 4,
 
@@ -51,6 +53,7 @@
     "groups": []
   },
   "group_blacklist_enabled": true,
+  "user_parses_per_minute": 20,
 
   "forward_contents": true,
   "forward_all_messages": false,
@@ -59,5 +62,6 @@
   "forward_media_threshold": 4,
 
   "parse_timeout": 60,
+  "media_timeout": 300,
   "max_concurrent_parses": 8
 }

@@ -1,7 +1,4 @@
 //! Douyin share-page fallback end to end.
-//!
-//! Kept in its own test binary: the anonymous ttwid it registers is cached
-//! process-wide, so this must be the only test that triggers registration.
 
 use std::path::PathBuf;
 
@@ -12,6 +9,12 @@ use serde_json::{Value, json};
 use test_harness::{FakeUpstream, Reply, TempApp};
 
 fn share_page(item_id: Option<&str>) -> Reply {
+    Reply::ok()
+        .content_type("text/html")
+        .body(share_html(item_id))
+}
+
+fn share_html(item_id: Option<&str>) -> String {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/douyin_router_data.json");
     let mut data: Value =
@@ -24,9 +27,7 @@ fn share_page(item_id: Option<&str>) -> Reply {
     if let Some(item_id) = item_id {
         item["aweme_id"] = json!(item_id);
     }
-    Reply::ok().content_type("text/html").body(format!(
-        "<html><body><script>window._ROUTER_DATA = {data};</script></body></html>"
-    ))
+    format!("<html><body><script>window._ROUTER_DATA = {data};</script></body></html>")
 }
 
 #[tokio::test]
@@ -78,6 +79,10 @@ async fn rejected_api_falls_back_to_the_share_page_with_an_anonymous_ttwid() {
             )
         );
         assert_eq!(video.duration, Some(15));
+        assert_eq!(
+            result.url,
+            Some(format!("https://www.douyin.com/video/{id}"))
+        );
     }
 
     // One registration serves every later share-page request.
@@ -97,4 +102,36 @@ async fn rejected_api_falls_back_to_the_share_page_with_an_anonymous_ttwid() {
         assert_eq!(request.header("user-agent"), Some(MOBILE_USER_AGENT));
     }
     fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn hanging_sources_leave_time_for_the_next_share_page() {
+    let fake = FakeUpstream::start().await;
+    let id = "7521023890996514083";
+    fake.route("www.douyin.com", "GET", "/aweme/v1/web/aweme/detail/")
+        .reply(Reply::hang());
+    fake.route("ttwid.bytedance.com", "POST", "/ttwid/union/register/")
+        .reply(Reply::hang());
+    fake.route("m.douyin.com", "GET", &format!("/share/video/{id}"))
+        .reply(Reply::hang());
+    // An error page is not searched for data.
+    fake.route("m.douyin.com", "GET", &format!("/share/note/{id}"))
+        .reply(Reply::status(500).body(share_html(Some(id))));
+    let page = fake
+        .route("www.iesdouyin.com", "GET", &format!("/share/video/{id}"))
+        .reply(share_page(Some(id)));
+    let (_app, engine) = TempApp::with_platforms(
+        &fake,
+        json!({ "download_media": false, "parse_timeout": 6 }),
+    );
+
+    let result = engine
+        .parse(&format!("https://www.douyin.com/video/{id}"))
+        .await
+        .expect("the last source answers in time")
+        .expect("douyin link matches");
+
+    assert_eq!(result.contents.len(), 1);
+    assert_eq!(page.hits(), 1);
+    assert_eq!(page.last_request().header("cookie"), None);
 }

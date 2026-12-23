@@ -36,11 +36,11 @@ impl DownloadKind {
         }
     }
 
-    fn add_format_args(self, cmd: &mut Command) {
+    fn add_format_args(self, cmd: &mut Command, max_size: u64) {
         match self {
             Self::Video => {
                 cmd.arg("-f")
-                    .arg("bv*+ba/b")
+                    .arg(video_format(max_size))
                     .arg("--merge-output-format")
                     .arg("mp4");
             }
@@ -62,6 +62,31 @@ impl DownloadKind {
             Self::Audio => "yt-dlp audio extraction failed",
         }
     }
+}
+
+/// Format selector for the best video that fits into `max_size` bytes (0 = any).
+///
+/// yt-dlp filters each stream before it merges them and cannot filter on the
+/// sum, so video and audio get separate shares of the limit. Streams of unknown
+/// size only count (`<=?`) when no stream is known to fit: YouTube lists an HLS
+/// variant without a size next to every file, up to 4K. When nothing fits, the
+/// lowest quality is left for `--max-filesize` to accept or report.
+fn video_format(max_size: u64) -> String {
+    if max_size == 0 {
+        return "bv*+ba/b".to_string();
+    }
+    let audio = max_size / 5;
+    let video = max_size - audio;
+    let known = ["filesize", "filesize_approx"]
+        .map(|size| format!("bv*[{size}<={video}]+ba[{size}<={audio}]/b[{size}<={max_size}]"));
+    let maybe = |limit: u64| format!("[filesize<=?{limit}][filesize_approx<=?{limit}]");
+    format!(
+        "{}/bv*{}+ba{}/b{}/wv*+wa/w",
+        known.join("/"),
+        maybe(video),
+        maybe(audio),
+        maybe(max_size),
+    )
 }
 
 impl YtdlpDownloader {
@@ -103,7 +128,7 @@ impl YtdlpDownloader {
     ) -> Command {
         let mut cmd = Command::new(&self.config.ytdlp_path);
         cmd.arg("-o").arg(output_template);
-        kind.add_format_args(&mut cmd);
+        kind.add_format_args(&mut cmd, self.config.max_size);
         if self.config.max_size > 0 {
             cmd.arg("--max-filesize")
                 .arg(self.config.max_size.to_string());
@@ -117,7 +142,12 @@ impl YtdlpDownloader {
         cmd
     }
 
-    fn check_duration_limit(&self, info: &VideoInfo) -> DownloadResult<()> {
+    fn check_limits(&self, info: &VideoInfo) -> DownloadResult<()> {
+        if info.is_live() {
+            return Err(DownloadError::Ytdlp(
+                "live streams cannot be downloaded".to_string(),
+            ));
+        }
         if self.config.max_duration > 0
             && let Some(duration) = info.duration_secs()
             && duration > self.config.max_duration
@@ -165,7 +195,7 @@ impl YtdlpDownloader {
         kind: DownloadKind,
     ) -> DownloadResult<PathBuf> {
         let info = self.extract_info(url).await?;
-        self.check_duration_limit(&info)?;
+        self.check_limits(&info)?;
 
         let output_path = self.output_path(url, kind);
         let _flight = self.flights.acquire(&output_path.to_string_lossy()).await;
@@ -198,6 +228,19 @@ impl YtdlpDownloader {
             ));
         }
 
+        // `--max-filesize` covers neither fragmented formats nor the sum of
+        // the merged streams. Extracted audio is exempt: FLAC is larger than
+        // the source the cap was applied to.
+        if kind == DownloadKind::Video && self.config.max_size > 0 {
+            let size = tokio::fs::metadata(&staged_output).await?.len();
+            if size > self.config.max_size {
+                return Err(DownloadError::FileTooLarge {
+                    size,
+                    limit: self.config.max_size,
+                });
+            }
+        }
+
         tokio::fs::rename(&staged_output, &output_path).await?;
         staging.cleanup().await;
 
@@ -208,8 +251,8 @@ impl YtdlpDownloader {
 /// Per-invocation staging directory inside `output_dir`.
 ///
 /// Removed asynchronously on the normal path via [`Self::cleanup`], with a
-/// synchronous `Drop` fallback so errors, timeouts, and dropped futures never
-/// leave partial yt-dlp outputs behind.
+/// `Drop` fallback so errors, timeouts, and dropped futures never leave
+/// partial yt-dlp outputs behind.
 struct StagingDir {
     path: PathBuf,
     cleaned: bool,
@@ -247,9 +290,34 @@ impl StagingDir {
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        if !self.cleaned {
-            let _ = std::fs::remove_dir_all(&self.path);
+        if !self.cleaned && !remove_staging(&self.path) {
+            // A dropped download kills yt-dlp without waiting for it, and the
+            // ffmpeg it started lives on: either can add a file while the
+            // directory is being removed. Retry off the async threads.
+            let path = std::mem::take(&mut self.path);
+            let _ = std::thread::Builder::new()
+                .name("ytdlp-cleanup".to_string())
+                .spawn(move || {
+                    for _ in 0..CLEANUP_RETRIES {
+                        std::thread::sleep(CLEANUP_RETRY_DELAY);
+                        if remove_staging(&path) {
+                            return;
+                        }
+                    }
+                    tracing::warn!(path = %path.display(), "Failed to remove yt-dlp staging directory");
+                });
         }
+    }
+}
+
+const CLEANUP_RETRIES: u32 = 20;
+const CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Remove a staging directory; `true` when it is gone.
+fn remove_staging(path: &Path) -> bool {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 

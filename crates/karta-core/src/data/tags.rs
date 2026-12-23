@@ -7,7 +7,7 @@
 //! - Stripping standalone tag-only lines and trailing hashtag runs from `title`,
 //!   `text`, and `Content::Text` so tags are never duplicated between body copy
 //!   and the card's tag-pill row
-//! - Preserving inline mid-sentence hashtags untouched so prose stays intact
+//! - Preserving hashtags that are part of a sentence, so prose stays intact
 //! - Skipping speculative extraction on forum/article platforms where `#` marks
 //!   floor numbers, preprocessor directives, or Markdown headings.
 
@@ -289,7 +289,7 @@ pub fn normalize_result_tags_with_hints(result: &mut ParseResult, extra_hints: &
 /// Strip standalone tag-only lines (and, when `strip_trailing` is true, trailing
 /// hashtag runs on the final remaining line) from `text`.
 ///
-/// Inline hashtags embedded mid-sentence remain untouched.
+/// Hashtags that are part of a sentence remain untouched, also at its end.
 pub fn strip_text_tags<'a>(
     text: &'a str,
     sorted_known: &[&str],
@@ -376,7 +376,7 @@ pub fn strip_text_tags<'a>(
                 break;
             }
         }
-        if !trailing_rev.is_empty() {
+        if !trailing_rev.is_empty() && !needs_tag(&last_line[..cut], trailing_rev.len()) {
             *last_line = last_line[..cut].trim_end();
             for name in trailing_rev.into_iter().rev() {
                 stripped.push((*line_idx, name));
@@ -418,6 +418,39 @@ pub fn strip_text_tags<'a>(
     };
 
     StripOutcome::Stripped { cleaned, tags }
+}
+
+/// Whether the text before `count` trailing hashtags is incomplete without
+/// them, as in "Live from #Tokyo" or "欢迎来到#上海".
+///
+/// When in doubt the text wins: a tag left in it is still readable, a sentence
+/// without its object is not.
+fn needs_tag(before: &str, count: usize) -> bool {
+    const CONNECTING_CHARS: &str = "在到和与跟及或是去从叫给把被对向用于为像：:，,、（(“「《【&+";
+    const CONNECTING_WORDS: [&str; 32] = [
+        "a", "an", "the", "this", "that", "my", "our", "your", "his", "her", "their", "its", "of",
+        "in", "on", "at", "to", "from", "for", "with", "by", "about", "into", "and", "or", "is",
+        "are", "was", "be", "as", "like", "than",
+    ];
+
+    let text = before.trim_end();
+    let Some(last) = text.chars().next_back() else {
+        return false;
+    };
+    // Written without a space, a single tag replaces a word of the sentence.
+    // Several tags are a list, however they are attached.
+    let is_attached = text.len() == before.len() && last.is_alphanumeric();
+    if count == 1 && (is_attached || last == '的') {
+        return true;
+    }
+    let word = text
+        .rsplit(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    CONNECTING_CHARS.contains(last)
+        || CONNECTING_WORDS
+            .iter()
+            .any(|connecting| word.eq_ignore_ascii_case(connecting))
 }
 
 fn drain_legacy_extra_tags(result: &mut ParseResult) {
@@ -859,6 +892,31 @@ mod tests {
         weibo.normalize_tags();
         assert_eq!(weibo.text.as_deref(), Some("今天的落日真美"));
         assert_eq!(weibo.tags, vec!["旅行日记"]);
+    }
+
+    #[test]
+    fn hashtags_that_complete_a_sentence_stay_in_it() {
+        for (text, cleaned) in [
+            ("Live from #Tokyo", None),
+            ("Thanks to the #OpenSource #community", None),
+            ("欢迎来到#上海", None),
+            ("今天聊聊 Rust 和 #Go", None),
+            ("最喜欢的 #川西", None),
+            ("本期话题：#旅行 #摄影", None),
+            ("我爱#上海", None),
+            // Lists after a complete sentence are still lifted.
+            ("Sunset over the bay #travel", Some("Sunset over the bay")),
+            ("终于到家了！#日常", Some("终于到家了！")),
+            ("我爱上海#旅行 #周末", Some("我爱上海")),
+        ] {
+            let mut post = ParseResult::new(Platform::Douyin).with_text(text);
+            post.normalize_tags();
+            assert_eq!(post.text.as_deref(), Some(cleaned.unwrap_or(text)));
+            assert_eq!(post.tags.is_empty(), cleaned.is_none(), "{text}");
+            let once = post.clone();
+            post.normalize_tags();
+            assert_eq!((post.text, post.tags), (once.text, once.tags));
+        }
     }
 
     #[test]

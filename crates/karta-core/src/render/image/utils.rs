@@ -195,7 +195,6 @@ pub fn draw_rounded_rect(
         img,
         Rect::at(x as i32, y as i32).of_size(width, height),
         radius,
-        false,
         |_| color,
     );
 }

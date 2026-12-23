@@ -5,6 +5,7 @@ use wreq::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
 use karta_core::Platform;
 use karta_core::constants::DEFAULT_USER_AGENT;
 use karta_core::data::ParseResult;
+use karta_core::deadline;
 use karta_core::download::SharedDownloader;
 use karta_core::error::{ParserError, Result};
 use karta_core::http;
@@ -17,6 +18,7 @@ mod syndication;
 mod vxtwitter;
 
 use fxtwitter::FxResponse;
+pub(crate) use result::deserialize_null_default;
 use syndication::syndication_token;
 use vxtwitter::VxTwitterResponse;
 
@@ -59,7 +61,7 @@ impl TwitterParser {
         // three fail, preserve an authoritative ContentNotFound (preferring
         // X's own syndication tombstone, then FxTwitter's 404/401); otherwise
         // report the primary FxTwitter error.
-        let fx_err = match self.fetch_via_fxtwitter(status_id).await {
+        let fx_err = match deadline::stage(3, self.fetch_via_fxtwitter(status_id)).await {
             Ok(tweet) => return Ok(tweet),
             Err(err) => {
                 tracing::debug!("fxtwitter failed ({err}), trying vxtwitter");
@@ -67,8 +69,7 @@ impl TwitterParser {
             }
         };
 
-        if let Ok(tweet) = self
-            .fetch_via_vxtwitter(status_id)
+        if let Ok(tweet) = deadline::stage(2, self.fetch_via_vxtwitter(status_id))
             .await
             .inspect_err(|err| {
                 tracing::debug!("vxtwitter failed ({err}), trying syndication API");
@@ -77,7 +78,7 @@ impl TwitterParser {
             return Ok(tweet);
         }
 
-        match self.fetch_via_syndication(status_id).await {
+        match deadline::stage(1, self.fetch_via_syndication(status_id)).await {
             Ok(tweet) => Ok(tweet),
             Err(synd_err) => {
                 tracing::debug!("syndication API also failed: {synd_err}");
@@ -111,15 +112,10 @@ impl TwitterParser {
                     "Tweet is private or unavailable".to_string(),
                 ));
             }
-            _ => http::check_status(&response)?,
+            _ => {}
         }
 
-        let data: FxResponse = response
-            .json()
-            .await
-            .map_err(|e| ParserError::Parse(format!("Failed to parse fxtwitter response: {e}")))?;
-
-        fxtwitter::parse_response(data)
+        fxtwitter::parse_response(http::checked_json::<FxResponse>(response).await?)
     }
 
     // -----------------------------------------------------------------------
@@ -133,14 +129,7 @@ impl TwitterParser {
         let headers = http::headers_with_referer(DEFAULT_USER_AGENT, "https://x.com/");
 
         let response = client.get(&api_url).headers(headers).send().await?;
-        http::check_status(&response)?;
-
-        let data: VxTwitterResponse = response
-            .json()
-            .await
-            .map_err(|e| ParserError::Parse(format!("Failed to parse vxtwitter response: {e}")))?;
-
-        vxtwitter::parse_response(data)
+        vxtwitter::parse_response(http::checked_json::<VxTwitterResponse>(response).await?)
     }
 
     // -----------------------------------------------------------------------
@@ -160,13 +149,7 @@ impl TwitterParser {
             http::headers_with_referer(DEFAULT_USER_AGENT, "https://platform.twitter.com/");
 
         let response = client.get(&api_url).headers(headers).send().await?;
-        http::check_status(&response)?;
-
-        let data: serde_json::Value = response.json().await.map_err(|e| {
-            ParserError::Parse(format!("Failed to parse syndication response: {e}"))
-        })?;
-
-        syndication::parse_tweet(&data)
+        syndication::parse_tweet(&http::checked_json(response).await?)
     }
 }
 

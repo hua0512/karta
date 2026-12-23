@@ -120,7 +120,7 @@ impl FakeTool {
 
         let path = dir.join(name);
         let sidecar = |ext: &str| dir.join(format!("{name}.{ext}"));
-        let log = sidecar("argv");
+        let (log, env) = (sidecar("argv"), sidecar("env"));
         std::fs::write(sidecar("stdout"), &self.stdout).expect("write fake stdout");
         std::fs::write(sidecar("stderr"), &self.stderr).expect("write fake stderr");
 
@@ -160,17 +160,20 @@ impl FakeTool {
             )
         });
 
-        // One line per invocation, arguments separated by U+001F.
+        // Each argument ends with U+001F and each invocation with U+001E:
+        // arguments may contain newlines.
         let script = format!(
             "#!/bin/sh\n\
              [ -n \"$FAKE_TOOL_PROBE\" ] && exit 0\n\
-             {{ printf '%s\\037' \"$@\"; printf '\\n'; }} >> {log}\n\
+             {{ printf '%s\\037' \"$@\"; printf '\\036'; }} >> {log}\n\
+             env > {env}\n\
              {check_inputs}\
              {output}\
              cat {stdout}\n\
              cat {stderr} >&2\n\
              exit {code}\n",
             log = shell_quote(&log.to_string_lossy()),
+            env = shell_quote(&env.to_string_lossy()),
             stdout = shell_quote(&sidecar("stdout").to_string_lossy()),
             stderr = shell_quote(&sidecar("stderr").to_string_lossy()),
             code = self.exit_code,
@@ -179,7 +182,7 @@ impl FakeTool {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake tool");
         wait_until_executable(&path);
-        InstalledTool { path, log }
+        InstalledTool { path, log, env }
     }
 }
 
@@ -188,6 +191,7 @@ impl FakeTool {
 pub struct InstalledTool {
     path: PathBuf,
     log: PathBuf,
+    env: PathBuf,
 }
 
 #[cfg(unix)]
@@ -201,12 +205,21 @@ impl InstalledTool {
         self.path.to_string_lossy().into_owned()
     }
 
+    /// Environment variable `name` as the last invocation saw it.
+    pub fn env(&self, name: &str) -> Option<String> {
+        let env = std::fs::read_to_string(&self.env).unwrap_or_default();
+        env.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .map(str::to_string)
+    }
+
     /// The argv of every invocation so far.
     pub fn invocations(&self) -> Vec<Vec<String>> {
         let log = std::fs::read_to_string(&self.log).unwrap_or_default();
-        log.lines()
-            .map(|line| {
-                line.split('\u{1f}')
+        log.split_terminator('\u{1e}')
+            .map(|invocation| {
+                invocation
+                    .split('\u{1f}')
                     .filter(|arg| !arg.is_empty())
                     .map(str::to_string)
                     .collect()

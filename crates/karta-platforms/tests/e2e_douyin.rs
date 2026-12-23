@@ -1,9 +1,6 @@
 //! Douyin parser end to end against the fake upstream: message link →
-//! requests → `ParseResult`.
-//!
-//! None of these scenarios reach the share-page fallback anonymously, so the
-//! process-wide anonymous ttwid is never registered here; that flow has its
-//! own test binary (`e2e_douyin_share_page.rs`).
+//! requests → `ParseResult`. The share-page fallback has its own file
+//! (`e2e_douyin_share_page.rs`).
 
 use karta_core::constants::MOBILE_USER_AGENT;
 use karta_core::data::{Content, ParseResult, VideoContent};
@@ -25,8 +22,8 @@ const ARTICLE_ID: &str = "7684141979752212594";
 
 struct Douyin {
     fake: FakeUpstream,
-    // Owns the data dir and config the engine uses.
-    _app: TempApp,
+    /// Owns the data dir and config the engine uses.
+    app: TempApp,
     engine: ParserEngine,
 }
 
@@ -34,11 +31,7 @@ impl Douyin {
     async fn start(overrides: Value) -> Self {
         let fake = FakeUpstream::start().await;
         let (app, engine) = TempApp::with_platforms(&fake, overrides);
-        Self {
-            fake,
-            _app: app,
-            engine,
-        }
+        Self { fake, app, engine }
     }
 
     async fn anonymous() -> Self {
@@ -65,6 +58,44 @@ impl Douyin {
                 &format!("/aweme/v1/web/aweme/detail/?aweme_id={id}&aid=6383"),
             )
             .reply(reply)
+    }
+
+    /// Detail API with the configured cookie, answering `reply`.
+    fn signed_detail(&self, id: &str, reply: Reply) -> Route {
+        self.fake
+            .route(
+                "www.douyin.com",
+                "GET",
+                &format!(
+                    "/aweme/v1/web/aweme/detail/?aweme_id={id}&device_platform=webapp&a_bogus"
+                ),
+            )
+            .reply(reply)
+    }
+
+    /// The visitor cookie registration and the four share pages of `id`, all
+    /// answering `reply`.
+    fn share_pages(&self, id: &str, reply: Reply) -> Vec<Route> {
+        self.fake
+            .route("ttwid.bytedance.com", "POST", "/ttwid/union/register/")
+            .reply(Reply::ok().set_cookie("ttwid=visitor-ttwid; Path=/"));
+        [
+            ("m.douyin.com", "video"),
+            ("m.douyin.com", "note"),
+            ("www.iesdouyin.com", "video"),
+            ("www.iesdouyin.com", "note"),
+        ]
+        .into_iter()
+        .map(|(host, kind)| {
+            self.fake
+                .route(host, "GET", &format!("/share/{kind}/{id}"))
+                .reply(reply.clone())
+        })
+        .collect()
+    }
+
+    async fn parse_error(&self, text: &str) -> ParserError {
+        self.engine.parse(text).await.expect_err("must not parse")
     }
 
     /// CDN ratio probes for the fixture video: 1080p answers without a size
@@ -179,16 +210,7 @@ async fn video_link_uses_the_anonymous_detail_api_and_probes_the_cdn_ratio() {
 #[tokio::test]
 async fn cookie_signs_the_detail_request() {
     let douyin = Douyin::start(json!({ "download_media": false, "douyin_cookie": COOKIE })).await;
-    let detail = douyin
-        .fake
-        .route(
-            "www.douyin.com",
-            "GET",
-            &format!(
-                "/aweme/v1/web/aweme/detail/?aweme_id={VIDEO_ID}&device_platform=webapp&aid=6383&a_bogus"
-            ),
-        )
-        .reply(FIXTURES.json("douyin_aweme_detail.json"));
+    let detail = douyin.signed_detail(VIDEO_ID, FIXTURES.json("douyin_aweme_detail.json"));
     douyin.cdn_probes();
 
     let result = douyin
@@ -205,6 +227,95 @@ async fn cookie_signs_the_detail_request() {
     assert_eq!(a_bogus.len(), 164, "{a_bogus}");
     // The signature is the last parameter, after the web parameter set.
     assert!(request.uri().ends_with(&format!("&a_bogus={a_bogus}")));
+    douyin.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn an_expired_cookie_falls_back_to_the_anonymous_api() {
+    let douyin = Douyin::start(json!({ "download_media": false, "douyin_cookie": COOKIE })).await;
+    let signed = douyin.signed_detail(VIDEO_ID, Reply::status(403));
+    let anonymous = douyin.anonymous_detail(VIDEO_ID, FIXTURES.json("douyin_aweme_detail.json"));
+    douyin.cdn_probes();
+
+    let result = douyin
+        .parse(&format!("https://www.douyin.com/video/{VIDEO_ID}"))
+        .await;
+
+    assert_eq!(result.text.as_deref(), Some("测试视频描述"));
+    assert_eq!((signed.hits(), anonymous.hits()), (1, 1));
+    assert_eq!(anonymous.last_request().header("cookie"), None);
+    douyin.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn hanging_probes_keep_the_finished_result() {
+    let douyin = Douyin::start(json!({ "download_media": false, "parse_timeout": 4 })).await;
+    let ids = ["uri-1", "uri-2", "uri-3"];
+    let images: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({ "clip_type": 4, "video": { "play_addr": { "uri": id } } }))
+        .collect();
+    douyin.anonymous_detail(
+        VIDEO_ID,
+        Reply::ok().json(&json!({
+            "aweme_detail": { "aweme_id": VIDEO_ID, "desc": "实况", "images": images }
+        })),
+    );
+    let probes = ids.map(|id| {
+        douyin
+            .fake
+            .route(
+                "aweme.snssdk.com",
+                "GET",
+                &format!("/aweme/v1/play/?video_id={id}&ratio=1080p"),
+            )
+            .reply(Reply::hang())
+    });
+
+    let result = douyin
+        .parse(&format!("https://www.douyin.com/note/{VIDEO_ID}"))
+        .await;
+
+    assert_eq!(result.contents.len(), 3);
+    for (content, id) in result.contents.iter().zip(ids) {
+        let Content::Video(video) = content else {
+            panic!("expected a live photo: {content:?}");
+        };
+        assert_eq!(
+            video.url.as_deref(),
+            Some(
+                format!("https://aweme.snssdk.com/aweme/v1/play/?video_id={id}&ratio=1080p&line=0")
+                    .as_str()
+            )
+        );
+    }
+    // Side by side: one stuck probe does not keep the others waiting.
+    assert_eq!(probes.map(|probe| probe.hits()), [1, 1, 1]);
+    // The payload names no share URL, so the result gets the web page.
+    assert_eq!(
+        result.url.as_deref(),
+        Some("https://www.douyin.com/note/7521023890996514083")
+    );
+}
+
+#[tokio::test]
+async fn the_answer_about_the_item_outlives_later_failures() {
+    let douyin = Douyin::anonymous().await;
+    douyin.anonymous_detail(
+        VIDEO_ID,
+        Reply::ok().json(&json!({ "status_code": 0, "aweme_detail": null })),
+    );
+    let pages = douyin.share_pages(VIDEO_ID, Reply::status(404));
+
+    let error = douyin
+        .parse_error(&format!("https://www.douyin.com/video/{VIDEO_ID}"))
+        .await;
+
+    assert!(
+        matches!(&error, ParserError::ContentNotFound(message) if message == "aweme_detail not found"),
+        "{error:?}"
+    );
+    assert!(pages.iter().all(|page| page.hits() == 1));
     douyin.fake.assert_no_unmatched();
 }
 
@@ -268,6 +379,10 @@ async fn live_links_use_the_signed_enter_api() {
         let result = douyin.parse(input).await;
 
         assert_live(&result, "测试直播间", "1234人");
+        assert_eq!(
+            result.url.as_deref(),
+            Some("https://live.douyin.com/23585383")
+        );
         assert_eq!(enter.hits(), 1, "{input}");
         assert_eq!(
             enter.last_request().header("referer"),
@@ -289,7 +404,8 @@ async fn webcast_links_use_the_reflow_api_with_the_short_link_ttwid() {
     ];
 
     for (input, ms_token) in cases {
-        let douyin = Douyin::anonymous().await;
+        let douyin =
+            Douyin::start(json!({ "download_media": false, "douyin_cookie": COOKIE })).await;
         douyin.short_link(
             "reflow1",
             "https://webcast.amemv.com/douyin/webcast/reflow/7300000000000000000?u_code=1",
@@ -308,7 +424,13 @@ async fn webcast_links_use_the_reflow_api_with_the_short_link_ttwid() {
         let result = douyin.parse(input).await;
 
         assert_live(&result, "回流直播间", "56人");
+        assert_eq!(
+            result.url.as_deref(),
+            Some("https://webcast.amemv.com/douyin/webcast/reflow/7300000000000000000")
+        );
         let request = reflow.last_request();
+        // The cookie belongs to douyin.com.
+        assert_eq!(request.header("cookie"), None);
         assert_eq!(
             request.query_param("msToken").as_deref(),
             Some(ms_token),
@@ -425,7 +547,13 @@ async fn offline_live_enter_enriches_cover_owner_and_stats_from_reflow() {
 
 #[tokio::test]
 async fn offline_live_enter_survives_reflow_enrichment_failure() {
-    let douyin = Douyin::anonymous().await;
+    for reply in [Reply::status(500), Reply::hang()] {
+        assert_enter_response_is_enough(reply).await;
+    }
+}
+
+async fn assert_enter_response_is_enough(enrichment: Reply) {
+    let douyin = Douyin::start(json!({ "download_media": false, "parse_timeout": 4 })).await;
     douyin
         .fake
         .route(
@@ -457,7 +585,7 @@ async fn offline_live_enter_survives_reflow_enrichment_failure() {
             "GET",
             "/webcast/room/reflow/info/?room_id=7716530660177152787&app_id=1128",
         )
-        .reply(Reply::status(500));
+        .reply(enrichment);
 
     let result = douyin.parse("https://live.douyin.com/8341471447").await;
 
@@ -513,6 +641,10 @@ async fn slides_use_the_slides_api() {
         assert_eq!(result.title.as_deref(), Some("图集标题"), "{input}");
         assert_eq!(result.text.as_deref(), Some("图集正文"));
         assert_eq!(result.timestamp, Some(1704067300));
+        assert_eq!(
+            result.url.as_deref(),
+            Some("https://www.iesdouyin.com/share/slides/7500000000000000001/")
+        );
         let [Content::Video(motion), Content::Image(still)] = result.contents.as_slice() else {
             panic!(
                 "expected a video slide then an image: {:?}",
@@ -650,38 +782,21 @@ async fn long_article_body_renders_in_order_across_chunks() {
 #[tokio::test]
 async fn filtered_item_reports_the_server_reason_after_every_fallback_fails() {
     let douyin = Douyin::start(json!({ "download_media": false, "douyin_cookie": COOKIE })).await;
-    let detail = douyin
-        .fake
-        .route(
-            "www.douyin.com",
-            "GET",
-            &format!("/aweme/v1/web/aweme/detail/?aweme_id={VIDEO_ID}"),
-        )
-        .reply(Reply::ok().json(&json!({
-            "status_code": 0,
-            "filter_list": [{ "aweme_id": VIDEO_ID, "filter_reason": "author_secret" }],
-            "aweme_detail": null
-        })));
-    let share_pages: Vec<Route> = [
-        ("m.douyin.com", "video"),
-        ("m.douyin.com", "note"),
-        ("www.iesdouyin.com", "video"),
-        ("www.iesdouyin.com", "note"),
-    ]
-    .into_iter()
-    .map(|(host, kind)| {
-        douyin
-            .fake
-            .route(host, "GET", &format!("/share/{kind}/{VIDEO_ID}"))
-            .reply(Reply::ok().content_type("text/html").body("<html></html>"))
-    })
-    .collect();
+    let filtered = Reply::ok().json(&json!({
+        "status_code": 0,
+        "filter_list": [{ "aweme_id": VIDEO_ID, "filter_reason": "author_secret" }],
+        "aweme_detail": null
+    }));
+    let signed = douyin.signed_detail(VIDEO_ID, filtered);
+    let anonymous = douyin.anonymous_detail(VIDEO_ID, Reply::status(403));
+    let share_pages = douyin.share_pages(
+        VIDEO_ID,
+        Reply::ok().content_type("text/html").body("<html></html>"),
+    );
 
     let error = douyin
-        .engine
-        .parse(&format!("https://www.douyin.com/video/{VIDEO_ID}"))
-        .await
-        .expect_err("a filtered item has no content");
+        .parse_error(&format!("https://www.douyin.com/video/{VIDEO_ID}"))
+        .await;
 
     match error {
         ParserError::ContentNotFound(message) => {
@@ -689,11 +804,115 @@ async fn filtered_item_reports_the_server_reason_after_every_fallback_fails() {
         }
         other => panic!("expected ContentNotFound, got {other:?}"),
     }
-    assert_eq!(detail.hits(), 1);
+    assert_eq!((signed.hits(), anonymous.hits()), (1, 1));
     for page in &share_pages {
         assert_eq!(page.hits(), 1);
-        // With a configured cookie no anonymous ttwid is attached.
-        assert_eq!(page.last_request().header("cookie"), None);
+        // The configured cookie stays on www.douyin.com.
+        assert_eq!(
+            page.last_request().header("cookie"),
+            Some("ttwid=visitor-ttwid")
+        );
     }
+    douyin.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn an_unsupported_share_target_is_named_despite_later_rejections() {
+    let douyin = Douyin::anonymous().await;
+    let carrier = |carrier_type: u32, answer: Value| {
+        for host in ["api5-normal-c-hl.amemv.com", "aweme.snssdk.com"] {
+            douyin
+                .fake
+                .route(
+                    host,
+                    "GET",
+                    &format!("/aweme/share/carrier/parse/?carrier_type={carrier_type}"),
+                )
+                .reply(Reply::ok().json(&answer));
+        }
+    };
+    carrier(
+        3,
+        json!({ "status_code": 0, "data": { "schema": "aweme://user/profile?sec_uid=x" } }),
+    );
+    for carrier_type in [4, 5, 6] {
+        carrier(
+            carrier_type,
+            json!({ "status_code": 100001, "data": { "message": "check_no_pass" } }),
+        );
+    }
+
+    let error = douyin
+        .parse_error("长按复制打开抖音，即可阅读文章 ˇˇ5w0ncBiCzhF99➝➝")
+        .await;
+
+    assert!(
+        error.to_string().contains("aweme://user/profile"),
+        "{error}"
+    );
+    douyin.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn a_registered_device_that_keeps_being_refused_is_replaced() {
+    let douyin = Douyin::start(json!({
+        "download_media": false,
+        "douyin_mobile": { "auto_register": true }
+    }))
+    .await;
+    douyin.anonymous_detail(VIDEO_ID, Reply::status(403));
+    douyin.share_pages(VIDEO_ID, Reply::status(404));
+    let register = douyin
+        .fake
+        .route("log.snssdk.com", "POST", "/service/2/device_register/")
+        .reply(Reply::ok().json(&json!({ "device_id_str": "1001", "install_id_str": "2001" })))
+        .reply(Reply::ok().json(&json!({ "device_id_str": "1002", "install_id_str": "2002" })));
+    let mobile = |host: &str, device: u32, reply: Reply| {
+        douyin
+            .fake
+            .route(
+                host,
+                "GET",
+                &format!("/aweme/v1/aweme/detail/?aweme_id={VIDEO_ID}&device_id={device}"),
+            )
+            .reply(reply)
+    };
+    // An empty answer is how the server turns a device away.
+    let refused = [
+        mobile("api5-normal-c-hl.amemv.com", 1001, Reply::ok()),
+        mobile("api3-normal-c-hl.amemv.com", 1001, Reply::ok()),
+    ];
+    let accepted = mobile(
+        "api5-normal-c-hl.amemv.com",
+        1002,
+        FIXTURES.json("douyin_aweme_detail.json"),
+    );
+    douyin.cdn_probes();
+    let link = format!("https://www.douyin.com/video/{VIDEO_ID}");
+    let cache = douyin.app.data_path().join("douyin-device.json");
+    let cached_device = || {
+        let cached: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        cached["device_id"].as_str().unwrap().to_string()
+    };
+
+    for _ in 0..3 {
+        douyin.parse_error(&link).await;
+    }
+    assert_eq!(register.hits(), 1);
+    assert_eq!(cached_device(), "1001");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cache).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let result = douyin.parse(&link).await;
+
+    assert_eq!(result.text.as_deref(), Some("测试视频描述"));
+    assert_eq!(register.hits(), 2);
+    assert_eq!(cached_device(), "1002");
+    assert_eq!(refused.map(|route| route.hits()), [3, 3]);
+    assert_eq!(accepted.hits(), 1);
     douyin.fake.assert_no_unmatched();
 }

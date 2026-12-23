@@ -11,7 +11,7 @@
 5. 按需下载并附带媒体（视频、图片、音频），并将图集聚合成与聊天平台无关的打包（`Bundle`）
 6. 适配器通过 OneBot 协议按顺序投递输出——卡片、打包（在 QQ 上即合并转发）、独立视频/音频
 
-同一时刻在途的相同链接只会解析一次（single-flight），解析结果带 LRU 缓存，且解析与渲染两个阶段分别受超时预算约束。
+同一时刻在途的相同链接只会解析一次（single-flight），解析结果带 LRU 缓存，解析、渲染以及每个音视频的下载各有独立时限。卡片先行发送，音视频随后发出。
 
 ## 项目结构 {#project-structure}
 
@@ -27,16 +27,20 @@ karta/
 │   │   ├── cache.rs       # LRU 内存缓存与 SHA-256 文件缓存
 │   │   ├── config.rs      # 配置模型
 │   │   ├── http.rs        # 共享 HTTP 工具（重试、重定向、请求头）
+│   │   ├── http/          # HTTP 客户端构建、DNS 与内网地址防护
+│   │   ├── deadline.rs    # 在多个备用来源之间分配时限
 │   │   └── html.rs        # HTML/BBCode 转文本转换器
 │   ├── karta-platforms/   # 每个平台一个模块 + create_all_parsers()
 │   ├── karta-kovi/        # 将 karta-core 桥接到 Kovi 机器人框架
-│   │   ├── access_control.rs # 框架层访问控制
+│   │   ├── access_control.rs # 关闭 Kovi 自带的访问控制
 │   │   ├── commands.rs    # 管理命令处理器（/status、/ban 等）
+│   │   ├── delivery.rs    # 按顺序逐条发送，或合并为一条转发
 │   │   ├── forward.rs     # OneBot 合并转发发送与回退
 │   │   ├── gate.rs        # ParseGate、并发限制与 single-flight 去重
 │   │   ├── input.rs       # QQ 文本 / JSON 卡片的 URL 提取
 │   │   ├── output.rs      # karta-core MessageOutput → Kovi Message
 │   │   ├── pipeline.rs    # 消息处理流水线、Bilibili 刷新与缓存清理
+│   │   ├── rate_limit.rs  # 单个用户的解析频率限制
 │   │   ├── reaction.rs    # 表情回应 API 兼容性探测
 │   │   └── state.rs       # 运行时状态持久化（state.json）
 │   ├── karta/             # 二进制入口：机器人主程序 + karta-cli

@@ -31,7 +31,7 @@ ghcr.io/hua0512/karta:0.1.0     # 固定到具体版本
 ghcr.io/hua0512/karta:0.1       # 某个次版本的最新补丁版
 ```
 
-镜像内置 `ffmpeg` 与原生卡片渲染所需的全部资源（包括字体与 `resources/logos/` 平台图标）。`yt-dlp` 需按需自行挂载（见[下文说明](#yt-dlp-in-docker)）。
+镜像内置 `ffmpeg` 与原生卡片渲染所需的全部资源（包括卡片字体、用于其他文字的 Noto 字体与 `resources/logos/` 平台图标）。`yt-dlp` 需按需自行挂载（见[下文说明](#yt-dlp-in-docker)）。
 
 必须挂载两个路径：
 
@@ -60,11 +60,13 @@ services:
 
 ### Docker 中的 yt-dlp {#yt-dlp-in-docker}
 
-镜像在编译时已启用 `ytdlp` 特性，但未内置 `yt-dlp` 可执行文件。当检测到 `yt-dlp` 时，YouTube 下载（以及 TikTok 回退）会自动调用它。挂载一个静态构建的 `yt-dlp` 即可启用：
+镜像在编译时已启用 `ytdlp` 特性，但未内置 `yt-dlp` 可执行文件。YouTube 音视频下载依赖 `yt-dlp`；TikTok 下载在检测到它时也会优先使用。挂载一个静态构建的 `yt-dlp` 即可启用：
 
 ```yaml
     volumes:
       - ./yt-dlp:/usr/local/bin/yt-dlp:ro
+      # yt-dlp 解析 YouTube 所需的 JavaScript 运行时
+      - ./deno:/usr/local/bin/deno:ro
 ```
 
 如果你挂载到了其他路径，请在 `config.json` 中设置 `"ytdlp_path"` 指向该路径。
@@ -82,10 +84,11 @@ services:
 | 依赖 | 用途 |
 |---|---|
 | `ffmpeg` | 合并音视频流（Bilibili、YouTube 等） |
-| `yt-dlp` | YouTube 下载与音频提取、TikTok 回退（可选） |
+| `yt-dlp` | YouTube 下载与音频提取、更高分辨率的 TikTok 视频（可选） |
+| `deno` | `yt-dlp` [解析 YouTube 所需](https://github.com/yt-dlp/yt-dlp/wiki/EJS)的 JavaScript 运行时（2.3 或更高版本） |
 
 ::: info 原生图片卡片与平台图标资源
-默认字体以及 10 个内置平台图标均已直接嵌入二进制文件（所有顶部装饰样式均由代码实时绘制），开启 `"render_type": "image"` 即可开箱即用，无需额外复制资源目录。如需覆盖内置图标，或为默认以文字标识展示的平台补充图标，可在 `data/karta/resources/logos/` 或工作目录的 `resources/logos/` 下放置 `<slug>.png`。
+默认字体以及 10 个内置平台图标均已直接嵌入二进制文件（所有顶部装饰样式均由代码实时绘制），开启 `"render_type": "image"` 即可开箱即用，无需额外复制资源目录。默认字体不含韩文、泰文、阿拉伯文等文字，如有需要请安装系统字体（Debian / Ubuntu 可安装 `fonts-noto-cjk` 与 `fonts-noto-core`）。如需覆盖内置图标，或为默认以文字标识展示的平台补充图标，可在 `data/karta/resources/logos/` 或工作目录的 `resources/logos/` 下放置 `<slug>.png`。
 :::
 
 ## 从源码构建 {#building-from-source}

@@ -38,8 +38,7 @@ impl WechatParser {
         let url = format!("https://{full_match}");
         let client = self.downloader.client();
 
-        // Short links may 302 to the canonical article URL; wreq clients do
-        // not follow redirects by default, so pin a per-request policy.
+        // Short links may 302 to the canonical article URL.
         let response = http::get_with_redirect(client, &url, self.get_headers()).await?;
         let page = http::checked_text(response).await?;
 

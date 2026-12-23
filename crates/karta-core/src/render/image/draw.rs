@@ -65,7 +65,7 @@ fn draw_placeholder(
     } else {
         (Rgba([28, 25, 32, 16]), Rgba([28, 25, 32, 26]))
     };
-    corners::fill(img, bounds, radius, false, |_| fill);
+    corners::fill(img, bounds, radius, |_| fill);
     if width >= 3 && height >= 3 {
         corners::stroke(img, bounds, radius, rim);
     }
@@ -133,14 +133,7 @@ fn draw_header(
         .content_width
         .saturating_sub(avatar_size + AVATAR_TEXT_GAP + logo_reserve);
     let name = if fonts.name.get_text_width(&data.name) > available {
-        let width = available
-            .saturating_sub(fonts.name.get_text_width("…"))
-            .max(1);
-        let first = super::text::wrap_text(&data.name, width, &fonts.name)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        format!("{first}…")
+        super::text::ellipsize(&data.name, available, &fonts.name)
     } else {
         data.name.clone()
     };
@@ -445,22 +438,36 @@ fn draw_graphics(
     // Draw image (centered)
     let (w, h) = data.image.dimensions();
     let img_x = ctx.x_pos + (ctx.content_width.saturating_sub(w)) / 2;
+    let remaining = (data.remaining_count > 0).then_some(data.remaining_count);
     if data.is_placeholder {
         draw_placeholder(img, img_x, ctx.y_pos, w, h, 14, ctx.is_dark);
+        if let Some(remaining) = remaining {
+            draw_remaining_label(img, img_x, ctx.y_pos, w, h, remaining, fonts, emoji_images);
+        }
     } else {
-        paste_image(img, &data.image, img_x, ctx.y_pos);
+        draw_gallery_tile(
+            img,
+            &data.image,
+            img_x,
+            ctx.y_pos,
+            remaining,
+            fonts,
+            emoji_images,
+        );
     }
     ctx.y_pos += h;
 
     // Draw alt text if any
-    if let Some(alt) = &data.alt_text {
+    if !data.alt_lines.is_empty() {
         ctx.y_pos += SECTION_SPACING;
         let mut font = fonts.extra.clone();
         font.fill = ctx.extra_fill;
-        let text_width = fonts.extra.get_text_width(alt);
-        let text_x = ctx.x_pos + (ctx.content_width.saturating_sub(text_width)) / 2;
-        draw_single_line(img, text_x, ctx.y_pos, alt, &font, emoji_images);
-        ctx.y_pos += fonts.extra.line_height;
+        for line in &data.alt_lines {
+            let text_width = font.get_text_width(line);
+            let text_x = ctx.x_pos + (ctx.content_width.saturating_sub(text_width)) / 2;
+            draw_single_line(img, text_x, ctx.y_pos, line, &font, emoji_images);
+            ctx.y_pos += font.line_height;
+        }
     }
 
     ctx.advance(0);
@@ -496,7 +503,7 @@ fn draw_repost(
             mix(ctx.accent, Rgba([42, 38, 46, 255]), 0.35),
         )
     };
-    corners::fill(img, bounds, REPOST_BORDER_RADIUS, false, |_| surface_fill);
+    corners::fill(img, bounds, REPOST_BORDER_RADIUS, |_| surface_fill);
     if width >= 3 && height >= 3 {
         corners::stroke(img, bounds, REPOST_BORDER_RADIUS, border_color);
     }

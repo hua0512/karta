@@ -376,3 +376,33 @@ async fn fxtwitter_404_and_empty_syndication_reports_not_found_instead_of_blank_
         "{outcome:?}"
     );
 }
+
+#[tokio::test]
+async fn hanging_apis_leave_time_for_the_last_one() {
+    let fake = FakeUpstream::start().await;
+    fake.route("api.fxtwitter.com", "GET", "/2/status/1904171341735178552")
+        .reply(Reply::hang());
+    fake.route("api.vxtwitter.com", "GET", "/i/status/1904171341735178552")
+        .reply(Reply::hang());
+    let syndication = fake
+        .route("cdn.syndication.twimg.com", "GET", "/tweet-result")
+        .reply(Reply::ok().json(&json!({
+            "__typename": "Tweet",
+            "id_str": "1904171341735178552",
+            "text": "still here",
+            "user": { "name": "Fortnite", "screen_name": "Fortnite" },
+        })));
+    let (_app, engine) = TempApp::with_platforms(
+        &fake,
+        json!({ "download_media": false, "parse_timeout": 3 }),
+    );
+
+    let result = engine
+        .parse("https://x.com/Fortnite/status/1904171341735178552")
+        .await
+        .expect("the third API answers in time")
+        .expect("twitter link matches");
+
+    assert_eq!(result.text.as_deref(), Some("still here"));
+    assert_eq!(syndication.hits(), 1);
+}

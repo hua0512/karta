@@ -5,8 +5,20 @@ use karta_core::html;
 
 use super::api::{ArticleData, FidData, FidPlayInfo, FidReward, PageInfo, WeiboData};
 
+/// Link to a status. The mobile site shows it without a login.
+pub(super) fn status_url(id: &str) -> String {
+    format!("https://m.weibo.cn/detail/{id}")
+}
+
 pub(super) fn build_status_result(data: &WeiboData) -> ParseResult {
     let mut result = ParseResult::new(Platform::Weibo);
+
+    if let Some(bid) = &data.bid {
+        result = result.with_url(status_url(bid));
+    }
+    if let Some(timestamp) = data.created_at.as_deref().and_then(parse_created_at) {
+        result = result.with_timestamp(timestamp);
+    }
 
     if let Some(text) = data.text.as_ref().map(|text| html::html_to_text(text)) {
         result = result.with_text(text);
@@ -28,6 +40,12 @@ pub(super) fn build_status_result(data: &WeiboData) -> ParseResult {
     }
 
     result
+}
+
+fn parse_created_at(created_at: &str) -> Option<i64> {
+    jiff::Timestamp::strptime("%a %b %d %H:%M:%S %z %Y", created_at.trim())
+        .ok()
+        .map(jiff::Timestamp::as_second)
 }
 
 pub(super) fn build_fid_result(data: &FidData) -> Result<ParseResult> {
@@ -62,8 +80,10 @@ pub(super) fn build_fid_result(data: &FidData) -> Result<ParseResult> {
     Ok(result)
 }
 
-pub(super) fn build_article_result(data: &ArticleData) -> ParseResult {
-    let mut result = ParseResult::new(Platform::Weibo);
+pub(super) fn build_article_result(data: &ArticleData, article_id: &str) -> ParseResult {
+    let mut result = ParseResult::new(Platform::Weibo).with_url(format!(
+        "https://weibo.com/ttarticle/p/show?id={article_id}"
+    ));
 
     if let Some(title) = &data.title {
         result = result.with_title(title);

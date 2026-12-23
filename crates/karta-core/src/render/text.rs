@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 
 use crate::data::ParseResult;
@@ -5,11 +7,10 @@ use crate::download::SharedDownloader;
 use crate::error::RenderResult;
 use crate::message::RenderOutput;
 
-use super::RenderOptions;
-use super::Renderer;
-
-mod forward;
-mod segments;
+use super::hydrate::{HydrateFor, hydrate};
+use super::media::{Collected, Item, body_text, collect_contents};
+use super::video::CoverFallback;
+use super::{PendingMedia, RenderOptions, Rendered, Renderer};
 
 /// Text-based renderer
 pub struct TextRenderer {
@@ -80,26 +81,34 @@ impl TextRenderer {
         (!parts.is_empty()).then(|| parts.join(" | "))
     }
 
-    /// Render a single result (without repost)
-    fn render_single(&self, result: &ParseResult, prefix: &str) -> String {
-        let mut lines = Vec::new();
-
-        // Header
-        lines.push(format!("{}{}", prefix, self.format_header(result)));
-
-        // Extra info
-        if let Some(extra) = self.format_extra(result) {
-            lines.push(format!("{}{}", prefix, extra));
-        }
-
-        // URL
+    /// Header, extra info and link of a single result (without repost)
+    fn render_single(&self, result: &ParseResult) -> String {
+        let mut lines = vec![self.format_header(result)];
+        lines.extend(self.format_extra(result));
         if self.options.append_url
             && let Some(url) = &result.url
         {
-            lines.push(format!("{}链接: {}", prefix, url));
+            lines.push(format!("链接: {url}"));
         }
-
         lines.join("\n")
+    }
+
+    /// Whether text and images go out as one bundle.
+    fn should_bundle(&self, collected: &Collected) -> bool {
+        // Character counts (see `split_text_segments`), not byte lengths,
+        // which would trip the threshold about 3x early for CJK.
+        let mut text_chars = 0;
+        let mut media = collected.pending.len();
+        for item in &collected.items {
+            match item {
+                Item::Text(text) => text_chars += text.chars().count(),
+                Item::Image(_) => media += 1,
+            }
+        }
+        let options = &self.options;
+        options.forward_contents
+            || (options.forward_text_threshold > 0 && text_chars > options.forward_text_threshold)
+            || (options.forward_media_threshold > 0 && media > options.forward_media_threshold)
     }
 }
 
@@ -117,39 +126,57 @@ impl Renderer for TextRenderer {
         &self,
         result: &ParseResult,
         downloader: &SharedDownloader,
-    ) -> RenderResult<Vec<RenderOutput>> {
+    ) -> RenderResult<Rendered> {
         tracing::debug!(
             platform = %result.platform,
             contents = result.contents.len(),
             "TextRenderer: rendering"
         );
 
-        // Build main text message
-        let mut text_parts = vec![self.render_single(result, "")];
+        let hydrated = hydrate(result.clone(), downloader, &self.options, HydrateFor::Text).await;
 
-        // Handle repost
-        if let Some(repost) = &result.repost {
-            text_parts.push(String::new());
-            text_parts.push("转发自:".to_string());
-            text_parts.push(self.render_single(repost, "  "));
-        }
-
-        let header_text = text_parts.join("\n");
-        let media_segments =
-            segments::collect_ordered_segments(result, downloader, &self.options).await;
-        let mut messages = forward::build_messages(header_text, media_segments, &self.options);
-
-        if self.options.use_base64 {
-            for output in &mut messages {
-                for msg in output.messages_mut() {
-                    for seg in &mut msg.segments {
-                        // Best-effort; keep original representation on failure.
-                        let _ = seg.to_base64().await;
-                    }
-                }
+        // The post, then whatever it reposts, each followed by its contents.
+        let mut collected = Collected::default();
+        let mut current = Some(&hydrated.result);
+        let mut header = self.render_single(&hydrated.result);
+        while let Some(post) = current {
+            collected.push_text(&header);
+            collected.push_text(body_text(post).unwrap_or_default());
+            collect_contents(
+                &mut collected,
+                post,
+                downloader,
+                &self.options,
+                CoverFallback::Send,
+                HashMap::new(),
+            );
+            current = post.repost.as_deref();
+            if let Some(repost) = current {
+                header = format!("转发自:\n{}", self.render_single(repost));
             }
         }
 
-        Ok(messages)
+        let bundle = self.should_bundle(&collected);
+        let notice = collected.failure_notice();
+        let messages: Vec<_> = collected
+            .items
+            .into_iter()
+            .map(Item::into_message)
+            .collect();
+        // A bundle of one message is pointless; send it plainly.
+        let mut ready = if bundle && messages.len() > 1 {
+            vec![RenderOutput::Bundle(messages)]
+        } else {
+            messages.into_iter().map(RenderOutput::Message).collect()
+        };
+        ready.extend(notice);
+        if self.options.use_base64 {
+            super::encode_base64(&mut ready).await;
+        }
+
+        Ok(Rendered {
+            ready,
+            pending: PendingMedia::new(collected.pending, &self.options),
+        })
     }
 }

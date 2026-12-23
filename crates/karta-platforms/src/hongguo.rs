@@ -22,6 +22,7 @@ use karta_core::Platform;
 use karta_core::config::HongguoApiAuth;
 use karta_core::constants::DEFAULT_USER_AGENT;
 use karta_core::data::{Content, GraphicsContent, ImageContent, ParseResult, VideoContent};
+use karta_core::deadline;
 use karta_core::download::SharedDownloader;
 use karta_core::error::{ParserError, Result};
 use karta_core::http;
@@ -35,6 +36,17 @@ mod spade;
 /// can run to hundreds of pages, which would swamp a chat message.
 const MAX_COMIC_IMAGES: usize = 50;
 
+/// Comic first, then player, then detail: the routes are disjoint, but
+/// registration order decides RegexSet precedence so keep the most specific
+/// route in front.
+fn registered_patterns() -> Vec<RegisteredPattern> {
+    patterns![
+        "hongguo_comic" => r"hongguoduanju\.com/comic/([0-9]+)",
+        "hongguo_player" => r"hongguoduanju\.com/player/([0-9]+)/([0-9]+)",
+        "hongguo_detail" => r"hongguoduanju\.com/detail(?:\?series_id=|/)([0-9]+)",
+    ]
+}
+
 /// Hongguo short-drama parser.
 pub struct HongguoParser {
     downloader: SharedDownloader,
@@ -45,19 +57,10 @@ pub struct HongguoParser {
 
 impl HongguoParser {
     pub fn new(downloader: SharedDownloader, api_auth: Option<HongguoApiAuth>) -> Self {
-        // Comic first, then player, then detail: the routes are disjoint, but
-        // registration order decides RegexSet precedence so keep the most
-        // specific route in front.
-        let patterns = patterns![
-            "hongguo_comic" => r"hongguoduanju\.com/comic/(\d+)",
-            "hongguo_player" => r"hongguoduanju\.com/player/(\d+)/(\d+)",
-            "hongguo_detail" => r"hongguoduanju\.com/detail(?:\?series_id=|/)(\d+)",
-        ];
-
         Self {
             downloader,
             api_auth,
-            patterns,
+            patterns: registered_patterns(),
         }
     }
 
@@ -65,15 +68,17 @@ impl HongguoParser {
         http::headers_with_referer(DEFAULT_USER_AGENT, "https://hongguoduanju.com/")
     }
 
+    /// Fetch a page and return its embedded router state.
+    async fn router_data(&self, url: &str) -> Result<serde_json::Value> {
+        let client = self.downloader.client();
+        let response = client.get(url).headers(self.get_headers()).send().await?;
+        extract_router_data(&http::checked_text(response).await?)
+    }
+
     /// Resolve one episode's playable video from its public SSR payload.
     async fn parse_episode(&self, series_id: &str, vid: &str) -> Result<ParseResult> {
         let url = format!("https://hongguoduanju.com/player/{}/{}", series_id, vid);
-        let client = self.downloader.client();
-
-        let response = client.get(&url).headers(self.get_headers()).send().await?;
-        let html = response.text().await?;
-
-        let data = extract_router_data(&html)?;
+        let data = self.router_data(&url).await?;
         let loader = data
             .get("loaderData")
             .ok_or_else(|| ParserError::Parse("Hongguo loaderData missing".to_string()))?;
@@ -93,19 +98,16 @@ impl HongguoParser {
             ParserError::Parse("Hongguo episode is not publicly accessible".to_string())
         })?;
 
-        // Prefer main_url; fall back to backup_url when main is missing/empty.
-        let chosen_url = vpi
-            .get("main_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                vpi.get("backup_url")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-            })
-            .ok_or_else(|| {
-                ParserError::Parse("Hongguo episode is not publicly accessible".to_string())
-            })?;
+        let media_urls: Vec<String> = ["main_url", "backup_url"]
+            .into_iter()
+            .filter_map(|key| text_field(vpi, key))
+            .map(str::to_string)
+            .collect();
+        if media_urls.is_empty() {
+            return Err(ParserError::Parse(
+                "Hongguo episode is not publicly accessible".to_string(),
+            ));
+        }
 
         let duration = vpi.get("duration").and_then(json_to_u64);
         let width = vpi.get("width").and_then(json_to_u64).map(|n| n as u32);
@@ -122,7 +124,7 @@ impl HongguoParser {
             .and_then(|v| v.as_str());
         let cover = pick_cover(vpi, series_detail);
 
-        let mut video = VideoContent::new().with_url(chosen_url);
+        let mut video = VideoContent::new().with_url_candidates(media_urls);
         if let Some(cover) = cover {
             video = video.with_cover(cover);
         }
@@ -154,12 +156,7 @@ impl HongguoParser {
     /// Resolve a series' info card (title, intro, cover) — no playable video.
     async fn parse_series_card(&self, series_id: &str) -> Result<ParseResult> {
         let url = format!("https://hongguoduanju.com/detail?series_id={}", series_id);
-        let client = self.downloader.client();
-
-        let response = client.get(&url).headers(self.get_headers()).send().await?;
-        let html = response.text().await?;
-
-        let data = extract_router_data(&html)?;
+        let data = self.router_data(&url).await?;
         let series_detail = data
             .get("loaderData")
             .and_then(find_series_detail)
@@ -167,7 +164,7 @@ impl HongguoParser {
 
         let name = series_detail.get("series_name").and_then(|v| v.as_str());
         let intro = series_detail.get("series_intro").and_then(|v| v.as_str());
-        let cover = series_detail.get("series_cover").and_then(|v| v.as_str());
+        let cover = text_field(series_detail, "series_cover");
         let tags: Vec<&str> = series_detail
             .get("tags")
             .and_then(|v| v.as_array())
@@ -212,12 +209,7 @@ impl HongguoParser {
     /// fallback whenever the authorized video path is unavailable or fails.
     async fn parse_comic(&self, book_id: &str) -> Result<ParseResult> {
         let url = format!("https://hongguoduanju.com/comic/{}", book_id);
-        let client = self.downloader.client();
-
-        let response = client.get(&url).headers(self.get_headers()).send().await?;
-        let html = response.text().await?;
-
-        let data = extract_router_data(&html)?;
+        let data = self.router_data(&url).await?;
         let loader = data
             .get("loaderData")
             .ok_or_else(|| ParserError::Parse("Hongguo loaderData missing".to_string()))?;
@@ -251,7 +243,10 @@ impl HongguoParser {
         // (usually CENC-encrypted) motion-comic stream. The anonymous endpoint
         // is risk-control gated, so never touch it without credentials.
         if self.api_auth.is_some() && !next_vid.is_empty() {
-            match self.resolve_motion_comic_video(series_id, next_vid).await {
+            // The gallery is in hand already, so a stuck API only costs its
+            // share of the time.
+            let video = self.resolve_motion_comic_video(series_id, next_vid);
+            match deadline::stage(2, video).await {
                 Ok(video) => {
                     let mut result = ParseResult::new(Platform::Hongguo)
                         .with_url(url.clone())
@@ -421,8 +416,7 @@ fn comic_gallery_images(content: &serde_json::Value) -> Vec<ImageContent> {
 fn comic_page_image(pic: &serde_json::Value) -> Option<ImageContent> {
     let url = ["pic_url", "low_pic_url"]
         .into_iter()
-        .filter_map(|key| pic.get(key).and_then(|v| v.as_str()))
-        .find(|value| !value.is_empty())?;
+        .find_map(|key| text_field(pic, key))?;
 
     let mut image = ImageContent::new().with_url(url);
     let width = pic.get("width").and_then(json_to_u64).map(|n| n as u32);
@@ -455,14 +449,16 @@ fn pick_cover<'a>(
     vpi: &'a serde_json::Value,
     series_detail: Option<&'a serde_json::Value>,
 ) -> Option<&'a str> {
-    vpi.get("poster_url")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            series_detail
-                .and_then(|sd| sd.get("series_cover"))
-                .and_then(|v| v.as_str())
-        })
+    text_field(vpi, "poster_url")
+        .or_else(|| series_detail.and_then(|sd| text_field(sd, "series_cover")))
+}
+
+/// Non-empty string field.
+fn text_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(|value| value.as_str())
+        .filter(|text| !text.is_empty())
 }
 
 /// Best-effort conversion of a JSON number (integer or float) to `u64`.
@@ -488,5 +484,26 @@ fn definition_label(width: Option<u32>, height: Option<u32>) -> Option<String> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_ascii_digits() {
+        for text in [
+            "https://hongguoduanju.com/comic/７１１１９４３",
+            "https://hongguoduanju.com/player/٧٥٤٦/٧٥٤٦",
+            "https://hongguoduanju.com/detail?series_id=７５４６",
+        ] {
+            assert!(
+                registered_patterns()
+                    .iter()
+                    .all(|pattern| !pattern.regex.is_match(text)),
+                "{text}"
+            );
+        }
     }
 }

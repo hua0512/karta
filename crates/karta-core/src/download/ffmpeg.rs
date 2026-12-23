@@ -14,8 +14,7 @@ mod probe;
 
 /// Generous upper bound for a single ffmpeg invocation. Sized for the worst
 /// case the bot permits: re-encoding a `DEFAULT_MAX_DURATION` (480 s) video
-/// with libx264 on slow hardware, or `merge_av_from_urls` reading both inputs
-/// from the network (whose HTTP side is bounded by `DOWNLOAD_TIMEOUT`).
+/// with libx264 on slow hardware.
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// `ffmpeg -version` should return instantly; anything slower than this is a
@@ -28,6 +27,8 @@ const STDERR_TAIL_BYTES: usize = 500;
 /// FFmpeg wrapper for video/audio processing
 pub struct FFmpeg {
     path: PathBuf,
+    /// Proxy URL for the streams ffmpeg reads from the network itself.
+    proxy: Option<String>,
 }
 
 impl FFmpeg {
@@ -35,7 +36,14 @@ impl FFmpeg {
     pub fn new(path: Option<String>) -> Self {
         Self {
             path: PathBuf::from(path.unwrap_or_else(|| "ffmpeg".to_string())),
+            proxy: None,
         }
+    }
+
+    /// Read network streams through `proxy`.
+    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+        self.proxy = proxy;
+        self
     }
 
     /// Run an ffmpeg command, capturing stderr via `.output()` so the pipe
@@ -52,6 +60,9 @@ impl FFmpeg {
             FFMPEG_TIMEOUT,
             Command::new(&self.path)
                 .args(args)
+                // Not `-http_proxy`: arguments are visible to every local user,
+                // and the URL may contain a password.
+                .envs(self.proxy.iter().map(|proxy| ("http_proxy", proxy)))
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)

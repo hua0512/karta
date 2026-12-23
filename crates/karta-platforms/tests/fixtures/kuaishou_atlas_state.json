@@ -1,0 +1,73 @@
+{
+  "request1": {
+    "result": 1
+  },
+  "request2": {
+    "result": 1,
+    "share": null
+  },
+  "request3": {
+    "result": 1,
+    "photo": {
+      "photoType": "VERTICAL_ATLAS",
+      "type": 1,
+      "singlePicture": true,
+      "timestamp": 1704067200793,
+      "caption": "快手测试图集标题 #测试",
+      "userName": "快手测试用户",
+      "headUrl": "https://p22.a.yximgs.com/uhead/test_avatar.jpg",
+      "mainMvUrls": [],
+      "coverUrls": [
+        {
+          "cdn": "p4.a.yximgs.com",
+          "url": "https://p4.a.yximgs.com/upic/test_atlas_cover.jpg"
+        },
+        {
+          "cdn": "p2.a.yximgs.com",
+          "url": "https://p2.a.yximgs.com/upic/test_atlas_cover.jpg"
+        }
+      ],
+      "ext_params": {
+        "mtype": 6,
+        "w": 720,
+        "h": 1600,
+        "atlas": {
+          "type": 2,
+          "cdnList": [
+            {
+              "cdn": "p4.a.yximgs.com"
+            },
+            {
+              "cdn": "p2.a.yximgs.com"
+            }
+          ],
+          "cdn": [
+            "p4.a.yximgs.com",
+            "p2.a.yximgs.com"
+          ],
+          "music": "/ufile/atlas/test_music.m4a",
+          "size": [
+            {
+              "w": 864,
+              "h": 1920
+            },
+            {
+              "w": 834,
+              "h": 1854
+            },
+            {
+              "w": 822,
+              "h": 1826
+            }
+          ],
+          "list": [
+            "/ufile/atlas/test_0.webp",
+            "/ufile/atlas/test_1.webp",
+            "/ufile/atlas/test_2.webp"
+          ]
+        }
+      }
+    },
+    "serialInfo": {}
+  }
+}

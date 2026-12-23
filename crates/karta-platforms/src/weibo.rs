@@ -73,64 +73,60 @@ impl WeiboParser {
             });
         }
 
-        let json: WeiboResponse = response.json().await?;
+        let json: WeiboResponse = http::checked_json(response).await?;
 
-        let data = json
-            .data
-            .ok_or_else(|| ParserError::ContentNotFound("Weibo data not found".to_string()))?;
+        let data = json.data.ok_or_else(|| {
+            // Says why: deleted, hidden by its author, …
+            let reason = json
+                .msg
+                .unwrap_or_else(|| "Weibo data not found".to_string());
+            ParserError::ContentNotFound(reason)
+        })?;
 
-        Ok(result::build_status_result(&data))
+        Ok(result::build_status_result(&data).with_url(result::status_url(weibo_id)))
     }
 
-    async fn parse_short_url(&self, full_match: &str) -> Result<ParseResult> {
-        let url = format!("https://{}", full_match);
-        let client = self.downloader.client();
-
-        let final_url = http::resolve_redirect(
-            client,
-            &url,
+    /// Where a `mapp.api.weibo.cn` share link redirects to.
+    async fn resolve_share_link(&self, full_match: &str) -> Result<String> {
+        let resolved = http::resolve_redirect(
+            self.downloader.client(),
+            &format!("https://{full_match}"),
             http::headers_with_referer(DEFAULT_USER_AGENT, "https://m.weibo.cn/"),
         )
-        .await?
-        .final_url;
-
-        // Try to extract weibo ID from final URL
-        for pattern in &self.patterns {
-            if pattern.name == "mapp_weibo" {
-                continue;
-            }
-            if let Some(caps) = pattern.regex.captures(&final_url) {
-                let weibo_id = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                return self.parse_weibo_id(weibo_id).await;
-            }
-        }
-
-        Err(ParserError::PatternNotMatched(format!(
-            "Could not extract weibo ID from: {}",
-            final_url
-        )))
+        .await?;
+        Ok(resolved.final_url)
     }
 
-    async fn dispatch(&self, match_result: MatchResult<'_>) -> Result<ParseResult> {
-        match match_result.pattern {
-            "mapp_weibo" => self.parse_short_url(match_result.full_match).await,
+    async fn dispatch(&self, matched: MatchResult<'_>) -> Result<ParseResult> {
+        if matched.pattern != patterns::SHARE_LINK {
+            return self.fetch(&matched).await;
+        }
+
+        let target = self.resolve_share_link(matched.full_match).await?;
+        let matched = self
+            .patterns
+            .iter()
+            .filter(|pattern| pattern.name != patterns::SHARE_LINK)
+            .find_map(|pattern| pattern.find(&target, &[]))
+            .ok_or_else(|| {
+                let page = target.split(['?', '#']).next().unwrap_or_default();
+                ParserError::PatternNotMatched(format!("Could not extract weibo ID from: {page}"))
+            })?;
+        self.fetch(&matched).await
+    }
+
+    /// Fetch what a match other than a share link points to.
+    async fn fetch(&self, matched: &MatchResult<'_>) -> Result<ParseResult> {
+        let id = matched.require_group(1)?;
+        match matched.pattern {
             "weibo_tv" => {
-                let mid = match_result.group(1).unwrap_or("");
-                let weibo_id = id::mid_to_id(mid);
+                let weibo_id = id::mid_to_id(id)
+                    .ok_or_else(|| ParserError::Parse(format!("Invalid weibo mid: {id}")))?;
                 self.parse_weibo_id(&weibo_id).await
             }
-            "video_weibo" => {
-                let fid = match_result.group(1).unwrap_or("");
-                self.parse_fid(fid).await
-            }
-            "article_ttarticle" | "article_id" | "article_card" => {
-                let article_id = match_result.group(1).unwrap_or("");
-                self.parse_article(article_id).await
-            }
-            _ => {
-                let weibo_id = match_result.group(1).unwrap_or("");
-                self.parse_weibo_id(weibo_id).await
-            }
+            "video_weibo" => self.parse_fid(id).await,
+            "article_ttarticle" | "article_id" | "article_card" => self.parse_article(id).await,
+            _ => self.parse_weibo_id(id).await,
         }
     }
 
@@ -152,20 +148,20 @@ impl WeiboParser {
 
         let post_body = format!(r#"data={{"Component_Play_Playinfo":{{"oid":"{}"}}}}"#, fid);
 
-        let response: FidResponse = client
+        let response = client
             .post(&url)
             .headers(headers)
             .body(post_body)
             .send()
-            .await?
-            .json()
             .await?;
+        let response: FidResponse = http::checked_json(response).await?;
 
         let data = response
             .data
             .ok_or_else(|| ParserError::ContentNotFound("FID data not found".to_string()))?;
 
-        result::build_fid_result(&data)
+        let result = result::build_fid_result(&data)?;
+        Ok(result.with_url(format!("https://video.weibo.com/show?fid={fid}")))
     }
 
     /// Parse article
@@ -188,14 +184,13 @@ impl WeiboParser {
 
         let headers = http::headers_with_referer(DEFAULT_USER_AGENT, "https://card.weibo.com/");
 
-        let response: ArticleResponse = client
+        let response = client
             .get(url)
             .headers(headers)
             .query(&params)
             .send()
-            .await?
-            .json()
             .await?;
+        let response: ArticleResponse = http::checked_json(response).await?;
 
         if response.msg.as_deref() != Some("success") {
             return Err(ParserError::Api {
@@ -210,7 +205,7 @@ impl WeiboParser {
             .data
             .ok_or_else(|| ParserError::ContentNotFound("Article data not found".to_string()))?;
 
-        Ok(result::build_article_result(&data))
+        Ok(result::build_article_result(&data, article_id))
     }
 }
 

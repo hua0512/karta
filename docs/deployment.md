@@ -12,7 +12,7 @@ ghcr.io/hua0512/karta:0.1.0     # pinned version
 ghcr.io/hua0512/karta:0.1       # newest patch of a minor
 ```
 
-The container image bundles `ffmpeg` and all native card rendering assets (fonts and platform logos). `yt-dlp` is supplied separately (see [yt-dlp in Docker](#yt-dlp-in-docker)).
+The container image bundles `ffmpeg` and all native card rendering assets (platform logos, the card font, and Noto fonts for other scripts). `yt-dlp` is supplied separately (see [yt-dlp in Docker](#yt-dlp-in-docker)).
 
 Two paths must be mounted into the container:
 
@@ -57,7 +57,7 @@ On first start, Karta writes `./data/karta/config.json` with default values. Edi
 
 ### yt-dlp in Docker
 
-The Docker image is built with the `ytdlp` Cargo feature, but does not bundle the `yt-dlp` binary itself. YouTube video/audio downloads (and TikTok fallback downloads) use `yt-dlp` when present.
+The Docker image is built with the `ytdlp` Cargo feature, but does not bundle the `yt-dlp` binary itself. YouTube video/audio downloads need `yt-dlp`; TikTok downloads use it when present.
 
 Mount a standalone `yt-dlp` binary into the container:
 
@@ -70,6 +70,8 @@ services:
       - ./kovi.conf.toml:/app/kovi.conf.toml
       - ./data:/app/data
       - ./yt-dlp:/usr/local/bin/yt-dlp:ro
+      # JavaScript runtime that yt-dlp needs for YouTube
+      - ./deno:/usr/local/bin/deno:ro
 ```
 
 If you mount it at another path, point `"ytdlp_path"` in `data/karta/config.json` to that path.
@@ -87,10 +89,11 @@ Install these optional runtime tools on `PATH` (or configure their paths in `con
 | Dependency | Needed for |
 |---|---|
 | `ffmpeg` | Merging separate video + audio streams (Bilibili, YouTube, etc.) |
-| `yt-dlp` | YouTube video/audio downloads and TikTok fallback (optional) |
+| `yt-dlp` | YouTube video/audio downloads, and TikTok videos in higher resolutions (optional) |
+| `deno` | JavaScript runtime that `yt-dlp` [needs for YouTube](https://github.com/yt-dlp/yt-dlp/wiki/EJS) (2.3 or newer) |
 
 ::: info Card rendering & platform logos with standalone binaries
-The default font and 10 bundled platform logos are embedded directly in the binary (and all header styles are rendered procedurally), so `"render_type": "image"` works standalone out of the box with no extra files required. To override a bundled logo (or supply logos for platforms that otherwise render text wordmarks), place `<slug>.png` under `data/karta/resources/logos/` or `./resources/logos/`.
+The default font and 10 bundled platform logos are embedded directly in the binary (and all header styles are rendered procedurally), so `"render_type": "image"` works standalone out of the box with no extra files required. For scripts the default font lacks, such as Korean, Thai, or Arabic, install system fonts (on Debian and Ubuntu: `fonts-noto-cjk` and `fonts-noto-core`). To override a bundled logo (or supply logos for platforms that otherwise render text wordmarks), place `<slug>.png` under `data/karta/resources/logos/` or `./resources/logos/`.
 :::
 
 ## Building from source

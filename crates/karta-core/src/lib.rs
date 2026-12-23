@@ -27,6 +27,7 @@ pub mod cache;
 pub mod config;
 pub mod constants;
 pub mod data;
+pub mod deadline;
 pub mod download;
 mod engine;
 pub mod error;
@@ -38,7 +39,7 @@ pub mod parser;
 pub mod render;
 
 // Re-exports for convenience
-pub use config::{BiliVideoCodec, BiliVideoQuality, Config, RenderType};
+pub use config::{BiliVideoCodec, BiliVideoQuality, Config, ConfigError, RenderType};
 pub use constants::Platform;
 pub use data::{Author, Content, ParseResult};
 pub use engine::ParserEngine;

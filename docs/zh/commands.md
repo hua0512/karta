@@ -14,7 +14,7 @@
 | `/unban <uid>` | 解除对指定 QQ 号的全局封禁 |
 
 ::: info `/status` 显示范围说明
-- **凭据状态**：`/status` 目前仅展示 7 个主要 Cookie 平台的凭据状态——`bilibili`、`youtube`、`xiaohongshu`、`twitter`、`weibo`、`xiaoheihe`、`douyin`（其中 `bilibili` 会区分扫码/刷新凭据 `credential: ok` 与手动 `cookie: configured`）。
+- **凭据状态**：`/status` 会展示 `bilibili`、`youtube`（`ytdlp_cookies_file`）、`xiaohongshu`、`xiaoheihe`、`douyin`、`instagram`、`wechatchannel` 的凭据状态；已填写的 `twitter`、`weibo` Cookie 显示为 `not used`（其中 `bilibili` 会区分扫码/刷新凭据 `credential: ok` 与手动 `cookie: configured`）。
 - **`yt-dlp` 状态**：仅根据 `config.json` 中是否配置了 `ytdlp_path` 或 `ytdlp_cookies_file` 判断为 `configured` / `not configured`，不会额外检测系统 `PATH` 中的可执行文件。
 :::
 

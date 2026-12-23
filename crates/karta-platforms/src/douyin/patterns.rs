@@ -4,15 +4,16 @@ use karta_core::parser::RegisteredPattern;
 use karta_core::patterns;
 
 pub(super) static VIDEO_ID_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?:video|note|slides|article)/(\d+)").expect("valid douyin video id regex")
+    regex::Regex::new(r"(?:video|note|slides|article)/([0-9]+)")
+        .expect("valid douyin video id regex")
 });
 
 pub(super) static LIVE_ID_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"live\.douyin\.com/(\d+)").expect("valid douyin live id regex")
+    regex::Regex::new(r"live\.douyin\.com/([0-9]+)").expect("valid douyin live id regex")
 });
 
 pub(super) static WEBCAST_ID_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"webcast\.amemv\.com/douyin/webcast/reflow/(\d+)")
+    regex::Regex::new(r"webcast\.amemv\.com/douyin/webcast/reflow/([0-9]+)")
         .expect("valid douyin webcast id regex")
 });
 
@@ -20,15 +21,15 @@ pub(super) fn registered_patterns() -> Vec<RegisteredPattern> {
     let mut patterns = patterns![
         "v.douyin"        => r"v\.douyin\.com/[a-zA-Z0-9_\-]+",
         "jx.douyin"       => r"jx\.douyin\.com/[a-zA-Z0-9_\-]+",
-        "webcast_amemv"   => r"webcast\.amemv\.com/[A-Za-z\d._?%&+\-=/#]*",
-        "douyin_live"     => r"live\.douyin\.com/(\d+)",
-        "douyin_live_path"=> r"www\.douyin\.com/live/(\d+)",
-        "douyin"          => r"(?:douyin\.com/(?:video|note|article)|www\.douyin\.com/share/(?:video|note|article))/(\d+)",
-        "douyin_slides"   => r"www\.douyin\.com/share/slides/(\d+)",
-        "douyin_modal"    => r"douyin\.com/(?:jingxuan|discover)\?[^#]*modal_id=(\d+)",
-        "iesdouyin"       => r"iesdouyin\.com/share/(?:slides|video|note|article)/(\d+)",
-        "m.douyin"        => r"m\.douyin\.com/share/(?:slides|video|note|article)/(\d+)",
-        "jingxuan.douyin" => r"jingxuan\.douyin\.com/m/(?:slides|video|note)/(\d+)",
+        "webcast_amemv"   => r"webcast\.amemv\.com/[A-Za-z0-9._?%&+\-=/#]*",
+        "douyin_live"     => r"live\.douyin\.com/([0-9]+)",
+        "douyin_live_path"=> r"www\.douyin\.com/live/([0-9]+)",
+        "douyin"          => r"(?:douyin\.com/(?:video|note|article)|www\.douyin\.com/share/(?:video|note|article))/([0-9]+)",
+        "douyin_slides"   => r"www\.douyin\.com/share/slides/([0-9]+)",
+        "douyin_modal"    => r"douyin\.com/(?:jingxuan|discover)\?[^#\s]*modal_id=([0-9]+)",
+        "iesdouyin"       => r"iesdouyin\.com/share/(?:slides|video|note|article)/([0-9]+)",
+        "m.douyin"        => r"m\.douyin\.com/share/(?:slides|video|note|article)/([0-9]+)",
+        "jingxuan.douyin" => r"jingxuan\.douyin\.com/m/(?:slides|video|note)/([0-9]+)",
         // Long-article share 口令 carry no URL, only a token wrapped in
         // doubled decorations that rotate between app versions: ˇˇ…➝➝
         // (caron/arrow), ŠŠ…︽︽, ǚǚ…ǚǚ, ^^…※※ (ASCII caret / reference
@@ -62,4 +63,26 @@ pub(super) fn registered_patterns() -> Vec<RegisteredPattern> {
         }
     }
     patterns
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_ascii_digits_within_one_link() {
+        for text in [
+            "https://www.douyin.com/video/７５２１０２３",
+            "https://live.douyin.com/٢٣٥٨٥٣٨٣",
+            "https://www.douyin.com/discover?a=1 其他链接 modal_id=123456789",
+        ] {
+            for pattern in registered_patterns() {
+                assert!(
+                    !pattern.regex.is_match(text),
+                    "{} matches {text}",
+                    pattern.name
+                );
+            }
+        }
+    }
 }

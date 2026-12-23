@@ -72,7 +72,7 @@ static NICKNAME_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Publish time appears as `var ct = "1712345678"`, `var create_time = ...`
 /// or `oriCreateTime = ...` depending on page generation; quoted or bare.
 static CREATE_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\b(?:var\s+ct|create_time|oriCreateTime)\s*=\s*['"]?(\d{10})['"]?"#)
+    Regex::new(r#"\b(?:var\s+ct|create_time|oriCreateTime)\s*=\s*['"]?([0-9]{10})['"]?"#)
         .expect("valid create_time regex")
 });
 

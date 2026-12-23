@@ -111,9 +111,8 @@ impl CornerMask {
         self.extent
     }
 
-    pub fn row(&self, y: u32, height: u32, top_only: bool) -> Option<&CornerRow> {
-        let edge = if top_only { y } else { y.min(height - 1 - y) };
-        self.rows.get(edge as usize)
+    pub fn row(&self, y: u32, height: u32) -> Option<&CornerRow> {
+        self.rows.get(y.min(height - 1 - y) as usize)
     }
 
     /// Antialiased coverage (0..=255) for a point `(x, y)` inside a `width × height` rectangle.
@@ -221,7 +220,6 @@ pub(super) fn fill(
     image: &mut RgbaImage,
     bounds: Rect,
     radius: u32,
-    top_only: bool,
     mut color_at: impl FnMut(u32) -> Rgba<u8>,
 ) {
     let mask = CornerMask::for_size(bounds.width(), bounds.height(), radius);
@@ -231,7 +229,7 @@ pub(super) fn fill(
         if y >= image.height() {
             break;
         }
-        let edge = mask.row(relative_y, bounds.height(), top_only);
+        let edge = mask.row(relative_y, bounds.height());
         let inset = edge.map_or(0, |row| row.inset);
         let left = (bounds.left() as u32 + inset).min(image.width()) as usize;
         let right = (bounds.right() as u32 + 1 - inset).min(image.width()) as usize;
@@ -266,7 +264,6 @@ mod tests {
                 &mut filled,
                 Rect::at(0, 0).of_size(width, height),
                 radius,
-                false,
                 |_| Rgba([90, 120, 150, 255]),
             );
             let mut clipped = RgbaImage::from_pixel(width, height, Rgba([90, 120, 150, 255]));

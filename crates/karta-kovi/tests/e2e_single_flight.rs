@@ -11,7 +11,7 @@ use serde_json::json;
 use test_harness::onebot::group_msg;
 
 #[tokio::test]
-async fn concurrent_identical_links_parse_once_and_both_reply() {
+async fn concurrent_messages_with_one_link_parse_once_and_both_reply() {
     let parser = Arc::new(
         bili_parser()
             .returning(bili_result("shared"))
@@ -24,7 +24,7 @@ async fn concurrent_identical_links_parse_once_and_both_reply() {
     // the same flight, independent of scheduling.
     tokio::time::pause();
     let first = group_msg(100, 200, BILI_LINK);
-    let second = group_msg(100, 201, BILI_LINK);
+    let second = group_msg(100, 201, &format!("look at this {BILI_LINK} lol"));
     let ids = [message_id(&first), message_id(&second)];
     adapter.bot.push(first);
     adapter.bot.push(second);

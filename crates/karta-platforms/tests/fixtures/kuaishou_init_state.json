@@ -1,19 +1,53 @@
 {
-  "pageTitle": "【测试】快手测试视频标题",
-  "photoData": {
+  "request1": {
+    "result": 1
+  },
+  "request2": {
+    "result": 1,
+    "share": null
+  },
+  "request3": {
+    "result": 1
+  },
+  "request4": {
+    "result": 1,
     "photo": {
+      "photoType": "VIDEO",
+      "type": 1,
+      "singlePicture": false,
+      "timestamp": 1704067200621,
+      "duration": 11180,
       "caption": "快手测试视频标题",
-      "timestamp": 1704067200000,
-      "headUrl": "https://tx2.a.yximgs.com/test_avatar.jpg",
       "userName": "快手测试用户",
+      "headUrl": "https://p22.a.yximgs.com/uhead/test_avatar.jpg",
       "mainMvUrls": [
         {
-          "url": "https://txmov2.a.yximgs.com/test_video.mp4"
+          "cdn": "tymov2.a.kwimgs.com",
+          "url": "https://tymov2.a.kwimgs.com/upic/test_video.mp4?tt=b"
+        },
+        {
+          "cdn": "txmov2.a.kwimgs.com",
+          "url": "https://txmov2.a.kwimgs.com/upic/test_video.mp4?tt=b"
         }
       ],
-      "coverUrl": "https://p3.a.yximgs.com/test_cover.jpg",
-      "duration": 15000,
-      "ext_params": null
-    }
+      "coverUrls": [
+        {
+          "cdn": "p2.a.yximgs.com",
+          "url": "https://p2.a.yximgs.com/upic/test_video_cover.jpg"
+        },
+        {
+          "cdn": "p23.a.yximgs.com",
+          "url": "https://p23.a.yximgs.com/upic/test_video_cover.jpg"
+        }
+      ],
+      "ext_params": {
+        "mtype": 3,
+        "w": 720,
+        "h": 1280,
+        "sound": 11190,
+        "video": 11180
+      }
+    },
+    "serialInfo": {}
   }
 }

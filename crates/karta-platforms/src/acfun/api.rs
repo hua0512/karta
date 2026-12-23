@@ -16,8 +16,16 @@ pub(super) struct VideoInfo {
     #[serde(rename = "coverUrl")]
     pub(super) cover_url: Option<String>,
     pub(super) user: Option<AcfunUser>,
+    /// The parts of the video, in order.
+    #[serde(rename = "videoList", default)]
+    pub(super) video_list: Vec<VideoPart>,
     #[serde(rename = "currentVideoInfo")]
     pub(super) current_video_info: Option<CurrentVideoInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct VideoPart {
+    pub(super) title: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

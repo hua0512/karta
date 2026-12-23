@@ -1,11 +1,13 @@
 //! Bilibili video, stream, AI-summary, and audio-only request flow.
 
-use karta_core::Platform;
-use karta_core::data::{AudioContent, Author, Content, ImageContent, ParseResult, VideoContent};
+use karta_core::data::{
+    AudioContent, Author, Content, DeferredDownload, ImageContent, ParseResult, VideoContent,
+};
 use karta_core::error::{ParserError, Result};
+use karta_core::{Platform, deadline};
 
 use super::BilibiliParser;
-use super::api::{AiConclusionData, ApiResponse, StreamInfo, VideoInfo};
+use super::api::{AiConclusionData, StreamInfo, VideoInfo};
 use super::cdn::ordered_cdn_urls;
 use super::format::format_stats;
 use super::stream::{build_video_content_from_stream, stream_download_headers};
@@ -41,18 +43,9 @@ impl BilibiliParser {
             return Err(ParserError::Parse("Missing bvid/aid".to_string()));
         }
 
-        let response: ApiResponse<VideoInfo> = self.get_wbi_signed(API_VIDEO_INFO, &params).await?;
-
-        if response.code != 0 {
-            return Err(ParserError::Api {
-                code: response.code,
-                message: response.message.unwrap_or_default(),
-            });
-        }
-
-        let video = response
-            .data
-            .ok_or_else(|| ParserError::ContentNotFound("Video data not found".to_string()))?;
+        let video: VideoInfo = self
+            .get_wbi_signed(API_VIDEO_INFO, &params, "Video data")
+            .await?;
         let selected = select_video_page(&video, page_num)?;
 
         let mut result = ParseResult::new(Platform::Bilibili)
@@ -76,7 +69,8 @@ impl BilibiliParser {
         result.add_extra("stats", format_stats(&video.stat));
 
         if self.cookie_string().await.is_some() && selected.cid > 0 {
-            match self.fetch_ai_conclusion(&video.bvid, selected.cid).await {
+            let summary = self.fetch_ai_conclusion(&video.bvid, selected.cid);
+            match deadline::stage(3, summary).await {
                 Ok(ai_summary) => result.add_extra("ai_summary", ai_summary),
                 Err(e) => tracing::warn!(
                     bvid = %video.bvid,
@@ -88,15 +82,13 @@ impl BilibiliParser {
         }
 
         if selected.cid > 0 && self.downloader.check_duration(selected.duration).is_ok() {
-            match self
-                .fetch_video_stream(
-                    &video.bvid,
-                    selected.cid,
-                    &selected.cover,
-                    selected.duration,
-                )
-                .await
-            {
+            let stream = self.fetch_video_stream(
+                &video.bvid,
+                selected.cid,
+                &selected.cover,
+                selected.duration,
+            );
+            match deadline::stage(2, stream).await {
                 Ok(video_content) => result.add_content(Content::Video(video_content)),
                 Err(e) => {
                     tracing::warn!(
@@ -135,6 +127,11 @@ impl BilibiliParser {
         cover: &str,
         duration: u64,
     ) -> Result<VideoContent> {
+        let stream = self.fetch_stream_info(bvid, cid).await?;
+        build_video_content_from_stream(&stream, cover, Some(duration), self.stream_options())
+    }
+
+    async fn fetch_stream_info(&self, bvid: &str, cid: i64) -> Result<StreamInfo> {
         let qn = self.video_quality.qn().to_string();
         let cid = cid.to_string();
         let params = [
@@ -144,27 +141,8 @@ impl BilibiliParser {
             ("fnval", "4048"),
             ("fourk", "1"),
         ];
-
-        let response: ApiResponse<StreamInfo> =
-            self.get_wbi_signed(API_VIDEO_STREAM, &params).await?;
-
-        if response.code != 0 {
-            return Err(ParserError::Api {
-                code: response.code,
-                message: response.message.unwrap_or_default(),
-            });
-        }
-
-        let stream = response
-            .data
-            .ok_or_else(|| ParserError::ContentNotFound("Stream data not found".to_string()))?;
-
-        Ok(build_video_content_from_stream(
-            &stream,
-            cover,
-            Some(duration),
-            self.stream_options(),
-        ))
+        self.get_wbi_signed(API_VIDEO_STREAM, &params, "Stream data")
+            .await
     }
 
     /// Fetch AI conclusion/summary for a video.
@@ -172,19 +150,9 @@ impl BilibiliParser {
         let cid = cid.to_string();
         let params = [("bvid", bvid), ("cid", cid.as_str()), ("up_mid", "0")];
 
-        let response: ApiResponse<AiConclusionData> =
-            self.get_wbi_signed(API_AI_CONCLUSION, &params).await?;
-
-        if response.code != 0 {
-            return Err(ParserError::Api {
-                code: response.code,
-                message: response.message.unwrap_or_default(),
-            });
-        }
-
-        let data = response.data.ok_or_else(|| {
-            ParserError::ContentNotFound("AI conclusion data not found".to_string())
-        })?;
+        let data: AiConclusionData = self
+            .get_wbi_signed(API_AI_CONCLUSION, &params, "AI conclusion data")
+            .await?;
 
         Ok(data.summary())
     }
@@ -196,48 +164,16 @@ impl BilibiliParser {
     pub(super) async fn parse_audio(&self, bvid: &str, page_num: u32) -> Result<ParseResult> {
         let params = [("bvid", bvid)];
 
-        let response: ApiResponse<VideoInfo> = self.get_wbi_signed(API_VIDEO_INFO, &params).await?;
-
-        if response.code != 0 {
-            return Err(ParserError::Api {
-                code: response.code,
-                message: response.message.unwrap_or_default(),
-            });
-        }
-
-        let video = response
-            .data
-            .ok_or_else(|| ParserError::ContentNotFound("Video data not found".to_string()))?;
+        let video: VideoInfo = self
+            .get_wbi_signed(API_VIDEO_INFO, &params, "Video data")
+            .await?;
         let selected = select_video_page(&video, page_num)?;
         if selected.cid <= 0 {
             return Err(ParserError::ContentNotFound("No pages found".to_string()));
         }
         self.downloader.check_duration(selected.duration)?;
 
-        let qn = self.video_quality.qn().to_string();
-        let cid_str = selected.cid.to_string();
-        let stream_params = [
-            ("bvid", bvid),
-            ("cid", cid_str.as_str()),
-            ("qn", qn.as_str()),
-            ("fnval", "4048"),
-            ("fourk", "1"),
-        ];
-
-        let stream_response: ApiResponse<StreamInfo> = self
-            .get_wbi_signed(API_VIDEO_STREAM, &stream_params)
-            .await?;
-
-        if stream_response.code != 0 {
-            return Err(ParserError::Api {
-                code: stream_response.code,
-                message: stream_response.message.unwrap_or_default(),
-            });
-        }
-
-        let stream = stream_response
-            .data
-            .ok_or_else(|| ParserError::ContentNotFound("Stream data not found".to_string()))?;
+        let stream = self.fetch_stream_info(bvid, selected.cid).await?;
         let audio_stream = stream
             .dash
             .as_ref()
@@ -249,12 +185,16 @@ impl BilibiliParser {
             self.cdn_mode,
         );
 
-        let headers = stream_download_headers();
-        let audio_path = self
-            .downloader
-            .download_audio_candidates(&audio_urls, Some(headers))
-            .await
-            .map_err(ParserError::Download)?;
+        let downloader = self.downloader.clone();
+        let download = DeferredDownload::new(move || {
+            let (downloader, urls) = (downloader.clone(), audio_urls.clone());
+            async move {
+                // Some mirrors only answer requests with a range.
+                downloader
+                    .download_audio_candidates(&urls, Some(stream_download_headers()))
+                    .await
+            }
+        });
 
         let title = selected.title;
 
@@ -262,7 +202,10 @@ impl BilibiliParser {
             .with_title(&title)
             .with_author(Author::new(&video.owner.name).with_avatar(&video.owner.face));
 
-        let audio = AudioContent::new().with_path(audio_path).with_title(&title);
+        let audio = AudioContent::new()
+            .with_title(&title)
+            .with_duration(selected.duration)
+            .with_deferred(download);
         result.add_content(Content::Audio(audio));
 
         Ok(result)

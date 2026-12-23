@@ -213,50 +213,14 @@ impl FFmpeg {
         Self::check(&result, "FFmpeg BGM merge")
     }
 
-    /// Merge video and audio from URLs directly.
-    pub async fn merge_av_from_urls(
-        &self,
-        video_url: &str,
-        audio_url: &str,
-        output_path: &Path,
-        headers: Option<&[(&str, &str)]>,
-    ) -> Result<(), DownloadError> {
-        let output_path = output_path
-            .to_str()
-            .ok_or_else(|| DownloadError::FFmpeg("Invalid output path".to_string()))?
-            .to_string();
-        let mut args = vec!["-y".to_string()];
-
-        if let Some(hdrs) = headers {
-            for (key, value) in hdrs {
-                args.push("-headers".to_string());
-                args.push(format!("{}: {}", key, value));
-            }
-        }
-
-        args.extend([
-            "-i".to_string(),
-            video_url.to_string(),
-            "-i".to_string(),
-            audio_url.to_string(),
-            "-c:v".to_string(),
-            "copy".to_string(),
-            "-c:a".to_string(),
-            "aac".to_string(),
-            "-strict".to_string(),
-            "experimental".to_string(),
-            output_path,
-        ]);
-
-        let output = self.exec(&args).await?;
-        Self::check(&output, "FFmpeg merge from URLs")
-    }
-
     /// Record the first `seconds` of a live stream into a playable file.
     ///
     /// A live URL never ends on its own, so `-t` is what bounds the transfer:
     /// without it ffmpeg would run until the global `FFMPEG_TIMEOUT`. Streams
     /// are copied, not re-encoded, so the clip stays cheap to produce.
+    ///
+    /// Fails when the configured proxy is one ffmpeg cannot use: connecting
+    /// directly would expose the traffic the operator wanted proxied.
     pub async fn record_stream(
         &self,
         stream_url: &str,
@@ -264,6 +228,15 @@ impl FFmpeg {
         seconds: u64,
         headers: Option<&[(&str, &str)]>,
     ) -> Result<(), DownloadError> {
+        if self
+            .proxy
+            .as_ref()
+            .is_some_and(|proxy| !proxy.starts_with("http://"))
+        {
+            return Err(DownloadError::FFmpeg(
+                "cannot record a stream: ffmpeg only supports http:// proxies".to_string(),
+            ));
+        }
         let output_path = output_path
             .to_str()
             .ok_or_else(|| DownloadError::FFmpeg("Invalid output path".to_string()))?
@@ -271,10 +244,14 @@ impl FFmpeg {
 
         let mut args = vec!["-y".to_string()];
         if let Some(headers) = headers {
-            for (key, value) in headers {
-                args.push("-headers".to_string());
-                args.push(format!("{}: {}", key, value));
-            }
+            // ffmpeg keeps only the last `-headers`, so all lines go in one.
+            args.push("-headers".to_string());
+            args.push(
+                headers
+                    .iter()
+                    .map(|(key, value)| format!("{key}: {value}\r\n"))
+                    .collect(),
+            );
         }
 
         args.extend([
@@ -290,8 +267,11 @@ impl FFmpeg {
             "mp4".to_string(),
             // FLV pulled from a live edge has no seekable index; without this
             // the moov atom cannot be written at the end of a copy remux.
+            // Not `empty_moov`: it writes the header before the first packet,
+            // too early to notice that the AAC of HLS segments needs
+            // converting, and the remux then fails.
             "-movflags".to_string(),
-            "frag_keyframe+empty_moov".to_string(),
+            "frag_keyframe".to_string(),
             output_path,
         ]);
 
@@ -408,5 +388,72 @@ impl FFmpeg {
         Err(DownloadError::FFmpeg(
             "FFmpeg cover extraction produced no frame".to_string(),
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use test_harness::tools::{FakeTool, OutputArg};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn recording_sends_every_header_in_one_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = FakeTool::new()
+            .writes(OutputArg::Last, "clip")
+            .install(dir.path(), "ffmpeg");
+        let output = dir.path().join("clip.mp4.part");
+        let headers = [
+            ("Referer", "https://live.example/"),
+            ("User-Agent", "agent"),
+        ];
+
+        FFmpeg::new(Some(tool.path_string()))
+            .record_stream("https://cdn.example/a.flv", &output, 7, Some(&headers))
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&output).unwrap(), b"clip");
+        let args = &tool.invocations()[0];
+        assert_eq!(
+            args[..5],
+            [
+                "-y",
+                "-headers",
+                "Referer: https://live.example/\r\nUser-Agent: agent\r\n",
+                "-i",
+                "https://cdn.example/a.flv",
+            ]
+        );
+        assert!(!args[5..].iter().any(|arg| arg == "-headers"), "{args:?}");
+    }
+
+    #[tokio::test]
+    async fn recording_uses_the_proxy_or_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = FakeTool::new()
+            .writes(OutputArg::Last, "clip")
+            .install(dir.path(), "ffmpeg");
+        let output = dir.path().join("clip.mp4.part");
+        let record = async |proxy: &str| {
+            FFmpeg::new(Some(tool.path_string()))
+                .with_proxy(Some(proxy.to_string()))
+                .record_stream("https://cdn.example/a.flv", &output, 7, None)
+                .await
+        };
+
+        let proxy = "http://user:secret@127.0.0.1:7890";
+        record(proxy).await.unwrap();
+        assert_eq!(tool.env("http_proxy").as_deref(), Some(proxy));
+        assert!(!format!("{:?}", tool.invocations()).contains("secret"));
+
+        let error = record("socks5://user:secret@127.0.0.1:1080")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("http:// proxies"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+        assert_eq!(tool.invocations().len(), 1);
     }
 }

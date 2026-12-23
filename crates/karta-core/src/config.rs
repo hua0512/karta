@@ -1,10 +1,12 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{
-    DEFAULT_CACHE_SIZE, DEFAULT_MAX_DURATION, DEFAULT_MAX_SIZE_MB, DEFAULT_PARSE_TIMEOUT, Platform,
+    DEFAULT_CACHE_MAX_SIZE_MB, DEFAULT_CACHE_SIZE, DEFAULT_MAX_DURATION, DEFAULT_MAX_SIZE_MB,
+    DEFAULT_MEDIA_TIMEOUT, DEFAULT_PARSE_TIMEOUT, Platform,
 };
 
 mod access;
@@ -82,7 +84,15 @@ pub struct Config {
     #[serde(default)]
     pub proxy: Option<String>,
 
-    /// Maximum file size in MB
+    /// Allow downloads from private and loopback addresses.
+    ///
+    /// Off by default: media URLs come from posts anyone can write, and must
+    /// not reach the bot's own network. Turn it on when local DNS maps
+    /// platform hosts to a gateway on the LAN.
+    #[serde(default)]
+    pub allow_private_addresses: bool,
+
+    /// Maximum file size in MB (0 = unlimited)
     #[serde(default = "default_max_size")]
     pub max_size: u64,
 
@@ -109,6 +119,11 @@ pub struct Config {
     /// Cache size (number of entries)
     #[serde(default = "default_cache_size")]
     pub cache_size: usize,
+
+    /// Disk space the downloaded media may use, in MB (0 = unlimited). The
+    /// oldest files are deleted first, on top of the 7-day expiry.
+    #[serde(default = "default_cache_max_size")]
+    pub cache_max_size: u64,
 
     /// Whether to download media files
     #[serde(default = "default_download_media")]
@@ -211,10 +226,17 @@ pub struct Config {
 
     /// Per-parse timeout in seconds (0 = no timeout).
     ///
-    /// Adapters apply the same value as a separate, equal budget for the
-    /// render stage (downloads + ffmpeg merges).
+    /// Building the reply (images, card, text) gets a second budget of the
+    /// same length. Audio and video have their own, `media_timeout`.
     #[serde(default = "default_parse_timeout")]
     pub parse_timeout: u64,
+
+    /// Time limit in seconds for fetching one audio or video file, including
+    /// any ffmpeg or yt-dlp work (0 = no timeout).
+    ///
+    /// These files are sent after the card, so a slow one delays only itself.
+    #[serde(default = "default_media_timeout")]
+    pub media_timeout: u64,
 
     /// Maximum number of messages parsed and rendered concurrently (0 = unlimited).
     ///
@@ -222,6 +244,11 @@ pub struct Config {
     /// spawn unbounded parallel downloads.
     #[serde(default = "default_max_concurrent_parses")]
     pub max_concurrent_parses: usize,
+
+    /// Links one user may have parsed per minute (0 = unlimited). Further
+    /// ones are ignored until the minute has passed.
+    #[serde(default = "default_user_parses_per_minute")]
+    pub user_parses_per_minute: usize,
 
     /// Auto-forward when combined text length exceeds this threshold (0 disables).
     #[serde(default = "default_forward_text_threshold")]
@@ -246,6 +273,10 @@ fn default_duration_maximum() -> u64 {
 
 fn default_cache_size() -> usize {
     DEFAULT_CACHE_SIZE
+}
+
+fn default_cache_max_size() -> u64 {
+    DEFAULT_CACHE_MAX_SIZE_MB
 }
 
 fn default_download_media() -> bool {
@@ -280,6 +311,14 @@ fn default_parse_timeout() -> u64 {
     DEFAULT_PARSE_TIMEOUT
 }
 
+fn default_media_timeout() -> u64 {
+    DEFAULT_MEDIA_TIMEOUT
+}
+
+fn default_user_parses_per_minute() -> usize {
+    20
+}
+
 fn default_max_concurrent_parses() -> usize {
     8
 }
@@ -307,12 +346,33 @@ impl Default for Config {
 /// Atomically write `contents` to `path` via a `<path>.tmp` sibling and rename,
 /// so a crash mid-write never leaves a truncated file behind.
 pub fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    atomic_write_with(path, contents, false)
+}
+
+/// [`atomic_write`] for files holding credentials: only the owner can read
+/// the result (on Unix).
+pub fn atomic_write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    atomic_write_with(path, contents, true)
+}
+
+fn atomic_write_with(path: &Path, contents: &[u8], private: bool) -> std::io::Result<()> {
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp_path = PathBuf::from(tmp_name);
 
+    let mut options = std::fs::File::options();
+    options.write(true).create(true).truncate(true);
+    if private {
+        // A leftover file would keep its old, possibly wider, permissions.
+        match std::fs::remove_file(&tmp_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
     {
-        let mut file = std::fs::File::create(&tmp_path)?;
+        let mut file = options.open(&tmp_path)?;
         file.write_all(contents)?;
         file.sync_all()?;
     }
@@ -335,41 +395,35 @@ impl Config {
         }
     }
 
-    /// Load configuration from the plugin data directory.
+    /// Load configuration from the plugin data directory, writing a default
+    /// file when there is none yet.
     ///
-    /// A default config file is only written when none exists yet. A file that
-    /// fails to read or parse is preserved (copied to `config.json.bad`) and
-    /// in-memory defaults are used without saving, so a typo can never destroy
-    /// user-supplied secrets like cookies.
-    pub fn load(data_path: &Path) -> Self {
-        let config_path = data_path.join("config.json");
-
-        if !config_path.exists() {
-            let config = Config::default();
-            let _ = config.save(data_path);
-            return config;
-        }
-
-        let parsed = std::fs::read_to_string(&config_path)
-            .map_err(|e| e.to_string())
-            .and_then(|content| serde_json::from_str(&content).map_err(|e| e.to_string()));
-
-        match parsed {
-            Ok(config) => config,
-            Err(e) => {
-                let bad_path = data_path.join("config.json.bad");
-                let _ = std::fs::copy(&config_path, &bad_path);
-                tracing::error!(
-                    "Failed to load {}: {}. A copy was saved to {} for recovery; \
-                     running with in-memory defaults (config file left untouched). \
-                     Fix config.json and restart.",
-                    config_path.display(),
-                    e,
-                    bad_path.display()
-                );
-                Config::default()
+    /// A file that cannot be read or parsed is an error, never a fallback to
+    /// defaults: those would silently drop the proxy and access control the
+    /// operator configured. The file is left untouched. Unknown top-level
+    /// keys only log a warning, so configs from other versions keep working.
+    pub fn load(data_path: &Path) -> Result<Self, ConfigError> {
+        let path = data_path.join("config.json");
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let config = Config::default();
+                if let Err(e) = config.save(data_path) {
+                    tracing::warn!("Failed to write default {}: {e}", path.display());
+                }
+                return Ok(config);
             }
+            Err(error) => return Err(ConfigError::Read { path, error }),
+        };
+
+        let config: Config = match serde_json::from_str(&content) {
+            Ok(config) => config,
+            Err(error) => return Err(ConfigError::Parse { path, error }),
+        };
+        for key in unknown_keys(&content) {
+            tracing::warn!("Unknown setting `{key}` in {} is ignored", path.display());
         }
+        Ok(config)
     }
 
     /// Save configuration to the plugin data directory
@@ -381,7 +435,7 @@ impl Config {
         }
 
         let content = serde_json::to_string_pretty(self)?;
-        atomic_write(&config_path, content.as_bytes())
+        atomic_write_private(&config_path, content.as_bytes())
     }
 
     /// Get the cache directory path
@@ -408,10 +462,56 @@ impl Config {
         self.disabled_platforms.contains(&platform)
     }
 
-    /// Get max size in bytes
+    /// Get max size in bytes (0 = unlimited)
     pub fn max_size_bytes(&self) -> u64 {
-        self.max_size * 1024 * 1024
+        self.max_size.saturating_mul(1024 * 1024)
     }
+
+    /// Get the media cache's disk limit in bytes (0 = unlimited)
+    pub fn cache_max_size_bytes(&self) -> u64 {
+        self.cache_max_size.saturating_mul(1024 * 1024)
+    }
+
+    /// Time limit for parsing, and again for building the reply.
+    pub fn parse_deadline(&self) -> Option<Duration> {
+        (self.parse_timeout > 0).then(|| Duration::from_secs(self.parse_timeout))
+    }
+
+    /// Time limit for fetching one audio or video file.
+    pub fn media_deadline(&self) -> Option<Duration> {
+        (self.media_timeout > 0).then(|| Duration::from_secs(self.media_timeout))
+    }
+}
+
+/// `config.json` exists but cannot be used. The message includes the cause.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {}: {error}", path.display())]
+    Read {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    #[error("{} is not valid: {error}", path.display())]
+    Parse {
+        path: PathBuf,
+        error: serde_json::Error,
+    },
+}
+
+/// Top-level keys of `content` that no [`Config`] field reads.
+fn unknown_keys(content: &str) -> Vec<String> {
+    let known = serde_json::to_value(Config::default());
+    let given = serde_json::from_str(content);
+    let (Ok(serde_json::Value::Object(known)), Ok(serde_json::Value::Object(given))) =
+        (known, given)
+    else {
+        return Vec::new();
+    };
+    given
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| !known.contains_key(key))
+        .collect()
 }
 
 #[cfg(test)]
@@ -419,24 +519,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn load_preserves_broken_config_and_falls_back_to_defaults() {
+    fn unusable_config_is_an_error_and_stays_untouched() {
+        for broken in [
+            r#"{"bili_cookie": "secret", oops}"#,
+            // One bad value must not discard the proxy next to it.
+            r#"{"proxy": "http://127.0.0.1:1", "disabled_platforms": ["no-such-platform"]}"#,
+            "",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("config.json");
+            std::fs::write(&path, broken).expect("write broken config");
+
+            let error = Config::load(dir.path()).expect_err(broken).to_string();
+
+            assert!(error.contains("config.json"), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
+    }
+
+    #[test]
+    fn missing_config_is_created_with_defaults() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let config_path = dir.path().join("config.json");
-        let broken = r#"{"bili_cookie": "secret", oops}"#;
-        std::fs::write(&config_path, broken).expect("write broken config");
-
-        let config = Config::load(dir.path());
-
-        // The broken file must not be overwritten, and a recovery copy exists.
-        assert_eq!(
-            std::fs::read_to_string(&config_path).expect("read config"),
-            broken
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("config.json.bad")).expect("read bad copy"),
-            broken
-        );
-        assert_eq!(config.bili_cookie, None);
+        let config = Config::load(dir.path()).expect("defaults");
         assert_eq!(config.cache_size, DEFAULT_CACHE_SIZE);
+        assert!(dir.path().join("config.json").is_file());
+        Config::load(dir.path()).expect("the written file loads");
+    }
+
+    #[test]
+    fn unknown_keys_are_reported() {
+        assert_eq!(
+            unknown_keys(r#"{"proxy": null, "acess_control": {}}"#),
+            ["acess_control"]
+        );
     }
 }

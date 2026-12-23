@@ -4,6 +4,7 @@
 use encoding_rs::GBK;
 use karta_core::Platform;
 use karta_core::data::Content;
+use karta_core::error::ParserError;
 use serde_json::json;
 use test_harness::{FakeUpstream, Reply, TempApp};
 
@@ -107,4 +108,75 @@ async fn forbidden_page_without_guest_cookie_is_an_api_error() {
     );
     assert_eq!(thread.hits(), 1, "no retry without a cookie");
     fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn page_without_a_post_is_an_error() {
+    let fake = FakeUpstream::start().await;
+    fake.route("nga.178.com", "GET", "/read.php?tid=1").reply(
+        Reply::ok()
+            .content_type("text/html")
+            .body("<html><title>提示信息</title><body>帖子发布或回复时间超过限制</body></html>"),
+    );
+    let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
+
+    let err = engine
+        .parse("https://nga.178.com/read.php?tid=1")
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, ParserError::ContentNotFound(_)), "{err:?}");
+    fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn only_web_images_are_taken_from_a_post() {
+    let fake = FakeUpstream::start().await;
+    fake.route("nga.178.com", "GET", "/read.php?tid=1").reply(
+        Reply::ok().content_type("text/html").body(
+            "<h3 id=\"postsubject0\">标题</h3><p id=\"postcontent0\">\
+             [img]file:///etc/passwd[/img][img]foo.jpg[/img]\
+             [img]https://img.nga.178.com/a.jpg[/img]</p>",
+        ),
+    );
+    let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
+
+    let result = engine
+        .parse("https://nga.178.com/read.php?tid=1")
+        .await
+        .unwrap()
+        .expect("nga link matches");
+
+    let urls: Vec<_> = result.images().iter().map(|i| i.url.clone()).collect();
+    assert_eq!(urls, [Some("https://img.nga.178.com/a.jpg".to_string())]);
+}
+
+#[tokio::test]
+async fn long_posts_keep_their_first_images() {
+    let fake = FakeUpstream::start().await;
+    let images: String = (1..=25)
+        .map(|n| format!("[img]https://img.nga.178.com/{n}.jpg[/img]"))
+        .collect();
+    fake.route("nga.178.com", "GET", "/read.php?tid=1").reply(
+        Reply::ok().content_type("text/html").body(format!(
+            "<h3 id=\"postsubject0\">标题</h3><p id=\"postcontent0\">{images}</p>"
+        )),
+    );
+    let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
+
+    let result = engine
+        .parse("https://nga.178.com/read.php?tid=1")
+        .await
+        .unwrap()
+        .expect("nga link matches");
+
+    let urls: Vec<_> = result.images().iter().map(|i| i.url.clone()).collect();
+    let first: Vec<_> = (1..=20)
+        .map(|n| Some(format!("https://img.nga.178.com/{n}.jpg")))
+        .collect();
+    assert_eq!(urls, first);
+    assert_eq!(
+        result.extra.get("图片").map(String::as_str),
+        Some("图片过多，仅附前 20 张（共 25 张）")
+    );
 }

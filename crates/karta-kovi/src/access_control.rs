@@ -1,56 +1,13 @@
-use kovi::bot::AccessControlMode;
-use kovi::bot::runtimebot::kovi_api::SetAccessControlList;
-use kovi::event::id::ID;
+use kovi::bot::runtimebot::RuntimeBot;
 
-use karta_core::config::{AccessControlConfig, AccessMode};
-
-/// Set up Kovi framework-level access control for the parser plugin.
+/// Turn Kovi's own access control for this plugin off.
 ///
-/// This configures blacklist/whitelist at the framework level so blocked
-/// users/groups never trigger any of the plugin's listeners.
-pub(crate) fn setup_access_control(
-    bot: &kovi::bot::runtimebot::RuntimeBot,
-    plugin_name: &str,
-    ac: &AccessControlConfig,
-) {
-    if let Err(e) = bot.set_plugin_access_control(plugin_name, true) {
-        tracing::error!("Failed to enable access control: {}", e);
-        return;
+/// `access_control` in `config.json` is enforced by the message handler:
+/// Kovi checks only the group list for group messages, so it can neither
+/// refuse a user there nor admit one. Kovi also restores the lists it saved
+/// on the last exit, which would keep applying after the config changed.
+pub(crate) fn disable_framework_access_control(bot: &RuntimeBot, plugin_name: &str) {
+    if let Err(e) = bot.set_plugin_access_control(plugin_name, false) {
+        tracing::error!("Failed to turn off Kovi's access control: {}", e);
     }
-
-    let mode = match ac.mode {
-        AccessMode::Blacklist => AccessControlMode::BlackList,
-        AccessMode::Whitelist => AccessControlMode::WhiteList,
-    };
-    if let Err(e) = bot.set_plugin_access_control_mode(plugin_name, mode) {
-        tracing::error!("Failed to set access control mode: {}", e);
-        return;
-    }
-
-    if !ac.users.is_empty()
-        && let Err(e) = bot.set_plugin_access_control_list(
-            plugin_name,
-            false,
-            SetAccessControlList::Changes(ac.users.iter().copied().map(ID::new).collect()),
-        )
-    {
-        tracing::error!("Failed to set access control user list: {}", e);
-    }
-
-    if !ac.groups.is_empty()
-        && let Err(e) = bot.set_plugin_access_control_list(
-            plugin_name,
-            true,
-            SetAccessControlList::Changes(ac.groups.iter().copied().map(ID::new).collect()),
-        )
-    {
-        tracing::error!("Failed to set access control group list: {}", e);
-    }
-
-    tracing::info!(
-        "Access control enabled: mode={:?}, {} users, {} groups",
-        ac.mode,
-        ac.users.len(),
-        ac.groups.len(),
-    );
 }

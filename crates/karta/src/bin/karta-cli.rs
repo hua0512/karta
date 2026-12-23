@@ -100,6 +100,7 @@ fn json_content_summary(result: &karta_core::ParseResult) -> serde_json::Value {
                 "audio_url": v.audio_url,
                 "cover": v.cover,
                 "duration": v.duration,
+                "fetched_when_rendered": v.deferred.is_some(),
                 "path": v.path.as_ref().map(|p| p.display().to_string()),
             }),
             Content::Image(i) => serde_json::json!({
@@ -113,6 +114,7 @@ fn json_content_summary(result: &karta_core::ParseResult) -> serde_json::Value {
                 "title": a.title,
                 "artist": a.artist,
                 "duration": a.duration,
+                "fetched_when_rendered": a.deferred.is_some(),
                 "path": a.path.as_ref().map(|p| p.display().to_string()),
             }),
             Content::Dynamic(_) => serde_json::json!({"type": "dynamic"}),
@@ -148,13 +150,19 @@ async fn main() -> anyhow::Result<()> {
     let data_path = args
         .data_path
         .unwrap_or_else(|| std::env::temp_dir().join("karta-cli"));
-    let mut config = Config::load(&data_path);
-
     if args.trace {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             EnvFilter::new("info,karta_platforms=debug,karta_core=info,karta=info")
         });
-        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        // Standard output is for the result, which may be JSON.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
+
+    let mut config = Config::load(&data_path)?;
+    if args.trace {
         tracing::info!(
             data_path = %data_path.display(),
             douyin_cookie_present = config.douyin_cookie.is_some(),

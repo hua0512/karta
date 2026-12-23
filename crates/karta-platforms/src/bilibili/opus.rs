@@ -5,13 +5,14 @@
 //! string plus a flat picture array, which reorders a photo essay into "all
 //! text, then all images".
 
-use karta_core::Platform;
-use karta_core::data::{Author, Content, ImageContent, ParseResult};
-use karta_core::error::{ParserError, Result};
+use karta_core::data::{Content, ImageContent, ParseResult};
+use karta_core::error::Result;
+use karta_core::{Platform, deadline};
 
 use super::BilibiliParser;
-use super::api::{ApiResponse, OpusDetail, OpusModule, OpusParagraph, OpusTextNode};
-use super::dynamic::DYNAMIC_FEATURES;
+use super::api::{ModuleAuthor, OpusDetail, OpusModule, OpusParagraph, OpusTextNode};
+use super::dynamic::{DYNAMIC_FEATURES, with_author};
+use crate::gallery::limit_images;
 
 /// Ordered text/image body of an opus (图文动态)
 const API_OPUS_DETAIL: &str = "https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/detail";
@@ -24,6 +25,25 @@ const MAX_SUMMARY_CHARS: usize = 500;
 const CAPTION_COLOR: &str = "#999999";
 
 impl BilibiliParser {
+    /// Parse an `/opus/` link.
+    ///
+    /// Every opus is also a dynamic with the same id. Risk control often
+    /// refuses the opus endpoint to anonymous visitors while still answering
+    /// the dynamic one, which has the same content without its order.
+    pub(super) async fn fetch_opus_link(&self, opus_id: &str) -> Result<ParseResult> {
+        match deadline::stage(2, self.fetch_opus(opus_id)).await {
+            Ok(result) => return Ok(result),
+            Err(e) => tracing::warn!(
+                opus_id,
+                error = %e,
+                "Opus detail failed; trying the dynamic endpoint"
+            ),
+        }
+        let item = self.fetch_dynamic_item(opus_id).await?;
+        let result = self.build_dynamic(&item).await;
+        Ok(result.with_url(opus_url(opus_id)))
+    }
+
     /// Parse an opus (图文动态), preserving its text/image order.
     pub(super) async fn fetch_opus(&self, opus_id: &str) -> Result<ParseResult> {
         // `timezone_offset` is UTC+8 in minutes, as the web client sends.
@@ -35,22 +55,16 @@ impl BilibiliParser {
             ("web_location", "333.1330"),
         ];
 
-        let response: ApiResponse<OpusDetail> =
-            self.get_wbi_signed(API_OPUS_DETAIL, &params).await?;
-
-        if response.code != 0 {
-            return Err(ParserError::Api {
-                code: response.code,
-                message: response.message.unwrap_or_default(),
-            });
-        }
-
-        let detail = response
-            .data
-            .ok_or_else(|| ParserError::ContentNotFound("Opus data not found".to_string()))?;
+        let detail: OpusDetail = self
+            .get_wbi_signed(API_OPUS_DETAIL, &params, "Opus data")
+            .await?;
 
         Ok(build_opus_result(&detail, opus_id))
     }
+}
+
+fn opus_url(opus_id: &str) -> String {
+    format!("https://www.bilibili.com/opus/{opus_id}")
 }
 
 /// One element of an opus body, in document order.
@@ -67,8 +81,7 @@ enum OpusNode {
 
 /// Build a [`ParseResult`] from an opus detail response.
 fn build_opus_result(detail: &OpusDetail, opus_id: &str) -> ParseResult {
-    let mut result = ParseResult::new(Platform::Bilibili)
-        .with_url(format!("https://www.bilibili.com/opus/{opus_id}"));
+    let mut result = ParseResult::new(Platform::Bilibili).with_url(opus_url(opus_id));
 
     if let Some(title) = detail
         .item
@@ -81,15 +94,7 @@ fn build_opus_result(detail: &OpusDetail, opus_id: &str) -> ParseResult {
     }
 
     if let Some(author) = author_module(&detail.item.modules) {
-        result = result.with_author(
-            Author::new(&author.name)
-                .with_uid(author.mid.to_string())
-                .with_avatar(&author.face)
-                .with_url(format!("https://space.bilibili.com/{}", author.mid)),
-        );
-        if let Some(pub_ts) = author.pub_ts {
-            result = result.with_timestamp(pub_ts);
-        }
+        result = with_author(result, author);
     }
 
     let mut text_parts = Vec::new();
@@ -122,6 +127,7 @@ fn build_opus_result(detail: &OpusDetail, opus_id: &str) -> ParseResult {
         result = result.with_text(summary);
     }
 
+    limit_images(&mut result);
     result
 }
 
@@ -134,7 +140,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{}…", truncated.trim_end())
 }
 
-fn author_module(modules: &[OpusModule]) -> Option<&super::api::OpusAuthor> {
+fn author_module(modules: &[OpusModule]) -> Option<&ModuleAuthor> {
     modules
         .iter()
         .find(|module| module.module_type == "MODULE_TYPE_AUTHOR")
@@ -194,7 +200,11 @@ fn extract_nodes(modules: &[OpusModule]) -> Vec<OpusNode> {
 
 /// Concatenated body text of a paragraph, or `None` when it carries none.
 fn paragraph_text(paragraph: &OpusParagraph) -> Option<String> {
-    let nodes = &paragraph.text.as_ref()?.nodes;
+    let nodes = &paragraph
+        .text
+        .as_ref()
+        .or(paragraph.heading.as_ref())?
+        .nodes;
     let text: String = text_pieces(nodes)
         .map(|(words, _)| words)
         .collect::<Vec<_>>()
@@ -233,16 +243,21 @@ fn split_caption(paragraph: &OpusParagraph) -> (Option<String>, String) {
     ((!alt.is_empty()).then(|| alt.to_string()), body)
 }
 
-/// Word/color pairs of the renderable nodes in a text paragraph.
+/// Text/color pairs of the renderable nodes in a text paragraph. Rich nodes
+/// have no color of their own and take that of the words before them.
 fn text_pieces(nodes: &[OpusTextNode]) -> impl Iterator<Item = (&str, Option<&str>)> {
-    nodes.iter().filter_map(|node| {
-        let node_type = node.node_type.as_deref()?;
-        if !matches!(node_type, "TEXT_NODE_TYPE_WORD" | "TEXT_NODE_TYPE_RICH") {
-            return None;
-        }
-        let word = node.word.as_ref()?;
-        (!word.words.is_empty()).then_some((word.words.as_str(), word.color.as_deref()))
-    })
+    let mut color = None;
+    nodes
+        .iter()
+        .filter_map(move |node| match (&node.word, &node.rich) {
+            (Some(word), _) => {
+                color = word.color.as_deref();
+                Some((word.words.as_str(), color))
+            }
+            (None, Some(rich)) => Some((rich.text.as_str(), color)),
+            (None, None) => None,
+        })
+        .filter(|(text, _)| !text.is_empty())
 }
 
 #[cfg(test)]
@@ -258,6 +273,45 @@ mod tests {
             "type": "TEXT_NODE_TYPE_WORD",
             "word": {"words": words, "color": color},
         })
+    }
+
+    /// Node and paragraph shapes as `www.bilibili.com/opus/<id>` embeds them.
+    #[test]
+    fn headings_and_rich_nodes_are_part_of_the_text() {
+        let rich = |kind: &str, text: &str| {
+            serde_json::json!({
+                "type": "TEXT_NODE_TYPE_RICH",
+                "word": null,
+                "rich": {"type": kind, "text": text, "orig_text": text, "jump_url": ""},
+            })
+        };
+        let detail = detail(serde_json::json!({
+            "item": {
+                "modules": [{
+                    "module_type": "MODULE_TYPE_CONTENT",
+                    "module_content": {"paragraphs": [
+                        {"para_type": 8, "text": null, "heading": {
+                            "level": 1,
+                            "nodes": [word_node("一、键盘", None)]
+                        }},
+                        {"para_type": 1, "text": {"nodes": [
+                            word_node("手感不错", None),
+                            rich("RICH_TEXT_NODE_TYPE_EMOJI", "[星星眼]"),
+                            word_node("，谢谢", None),
+                            rich("RICH_TEXT_NODE_TYPE_AT", "@某人")
+                        ]}}
+                    ]}
+                }]
+            }
+        }));
+
+        assert_eq!(
+            extract_nodes(&detail.item.modules),
+            [
+                OpusNode::Text("一、键盘".to_string()),
+                OpusNode::Text("手感不错[星星眼]，谢谢@某人".to_string()),
+            ]
+        );
     }
 
     #[test]

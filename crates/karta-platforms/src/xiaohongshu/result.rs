@@ -29,13 +29,14 @@ pub(super) fn build_from_discovery_data(data: &serde_json::Value) -> Result<Pars
 }
 
 fn build_result_from_note(note: &serde_json::Value) -> Result<ParseResult> {
-    let title = string_field(note, "title").unwrap_or_default().to_owned();
     let desc = string_field(note, "desc").unwrap_or_default().to_owned();
 
     let mut result = ParseResult::new(Platform::Xiaohongshu)
-        .with_title(title)
         .with_author(author_from_user(note.get("user"), "nickname"))
         .with_contents(collect_explore_contents(note));
+    if let Some(title) = string_field(note, "title") {
+        result = result.with_title(title);
+    }
     if let Some(timestamp) = timestamp_seconds(note) {
         result = result.with_timestamp(timestamp);
     }
@@ -49,17 +50,16 @@ fn build_result_from_discovery(
     note_data: &serde_json::Value,
     preload_data: Option<&serde_json::Value>,
 ) -> Result<ParseResult> {
-    let title = string_field(note_data, "title")
-        .unwrap_or_default()
-        .to_owned();
     let desc = string_field(note_data, "desc")
         .unwrap_or_default()
         .to_owned();
 
     let mut result = ParseResult::new(Platform::Xiaohongshu)
-        .with_title(title)
         .with_author(author_from_user(note_data.get("user"), "nickName"))
         .with_contents(collect_discovery_contents(note_data, preload_data));
+    if let Some(title) = string_field(note_data, "title") {
+        result = result.with_title(title);
+    }
     if let Some(timestamp) = timestamp_seconds(note_data) {
         result = result.with_timestamp(timestamp);
     }
@@ -70,15 +70,9 @@ fn build_result_from_discovery(
 }
 
 fn author_from_user(user: Option<&serde_json::Value>, name_key: &str) -> Author {
-    let nickname = user
-        .and_then(|user| user.get(name_key))
-        .and_then(|value| value.as_str())
-        .unwrap_or("小红书用户");
-    let mut author = Author::new(nickname);
-    if let Some(avatar_url) = user
-        .and_then(|user| user.get("avatar"))
-        .and_then(|value| value.as_str())
-    {
+    let field = |key| user.and_then(|user| string_field(user, key));
+    let mut author = Author::new(field(name_key).unwrap_or("小红书用户"));
+    if let Some(avatar_url) = field("avatar") {
         author = author.with_avatar(avatar_url);
     }
     author
@@ -130,7 +124,6 @@ fn collect_discovery_contents(
     if note_type == "video"
         && let Some(video) = note_data.get("video")
         && let Some((video_url, stream_duration)) = string_field(video, "url")
-            .filter(|url| !url.is_empty())
             .map(|url| (url, None))
             .or_else(|| video.pointer("/media/stream").and_then(best_stream))
     {
@@ -216,7 +209,7 @@ fn best_stream(stream: &serde_json::Value) -> Option<(&str, Option<u64>)> {
         .filter_map(|group| group.as_array())
         .flatten()
         .find_map(|entry| {
-            let url = string_field(entry, "masterUrl").filter(|url| !url.is_empty())?;
+            let url = string_field(entry, "masterUrl")?;
             let duration = entry.get("duration").and_then(duration_millis_to_secs);
             Some((url, duration))
         })
@@ -318,7 +311,7 @@ fn add_common_metadata(result: &mut ParseResult, note: &serde_json::Value) {
         }
     }
 
-    if let Some(ip_location) = string_field(note, "ipLocation").filter(|value| !value.is_empty()) {
+    if let Some(ip_location) = string_field(note, "ipLocation") {
         result.add_extra("IP属地", ip_location);
     }
 }
@@ -329,8 +322,12 @@ fn timestamp_seconds(note: &serde_json::Value) -> Option<i64> {
         .map(|time| time / 1000)
 }
 
+/// Non-empty string field.
 fn string_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(|value| value.as_str())
+    value
+        .get(key)
+        .and_then(|value| value.as_str())
+        .filter(|text| !text.is_empty())
 }
 
 #[cfg(test)]
@@ -377,6 +374,44 @@ mod tests {
                 "https://example.com/slide3-detail.jpg"
             ]
         );
+    }
+
+    #[test]
+    fn empty_strings_count_as_missing() {
+        let images = serde_json::json!([
+            {"urlSizeLarge": "", "urlDefault": "https://example.com/1.jpg"},
+            {"urlSizeLarge": "", "urlDefault": ""}
+        ]);
+        let explore = serde_json::json!({
+            "note": {"noteDetailMap": {"n1": {"note": {
+                "title": "",
+                "type": "normal",
+                "user": {"nickname": "", "avatar": ""},
+                "imageList": images
+            }}}}
+        });
+        let discovery = serde_json::json!({
+            "noteData": {"data": {"noteData": {
+                "title": "",
+                "type": "normal",
+                "user": {"nickName": "", "avatar": ""},
+                "imageList": images
+            }}}
+        });
+
+        for result in [
+            build_from_explore_data(&explore, "n1").unwrap(),
+            build_from_discovery_data(&discovery).unwrap(),
+        ] {
+            assert_eq!(result.title, None);
+            let author = result.author.as_ref().unwrap();
+            assert_eq!(author.name, "小红书用户");
+            assert_eq!(author.avatar, None);
+            let [Content::Image(image)] = result.contents.as_slice() else {
+                panic!("expected one image: {:?}", result.contents);
+            };
+            assert_eq!(image.url.as_deref(), Some("https://example.com/1.jpg"));
+        }
     }
 
     #[test]

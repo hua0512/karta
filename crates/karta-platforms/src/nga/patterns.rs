@@ -14,6 +14,6 @@ pub(super) fn registered_patterns() -> Vec<RegisteredPattern> {
     // on unrelated sites (Steam, ad trackers) and would trigger a network
     // fetch of nga.178.com for every match.
     patterns![
-        "nga" => r"(?:bbs\.nga\.cn|nga\.178\.com|ngabbs\.com)/read\.php\?(?:[^#\s]*&)?tid=(\d+)",
+        "nga" => r"(?:bbs\.nga\.cn|nga\.178\.com|ngabbs\.com)/read\.php\?(?:[^#\s]*&)?tid=([0-9]+)",
     ]
 }

@@ -113,6 +113,12 @@ pub const DEFAULT_PARSE_TIMEOUT: u64 = 60;
 /// Download timeout in seconds
 pub const DOWNLOAD_TIMEOUT: u64 = 300;
 
+/// Default time limit in seconds for fetching one audio or video file
+pub const DEFAULT_MEDIA_TIMEOUT: u64 = 300;
+
+/// Default disk limit for downloaded media in MB
+pub const DEFAULT_CACHE_MAX_SIZE_MB: u64 = 2048;
+
 /// Default maximum file size in MB
 pub const DEFAULT_MAX_SIZE_MB: u64 = 90;
 

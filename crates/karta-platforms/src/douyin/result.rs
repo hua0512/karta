@@ -321,6 +321,11 @@ fn collect_url_slices(lists: &[Option<&[String]>]) -> Vec<String> {
     out
 }
 
+/// Durations arrive in milliseconds.
+fn whole_seconds(millis: i64) -> u64 {
+    (millis / 1000).max(0) as u64
+}
+
 fn build_aweme_image_contents(item: &AwemeDetail) -> Vec<Content> {
     let bgm_urls = item
         .music
@@ -356,7 +361,7 @@ fn build_aweme_image_contents(item: &AwemeDetail) -> Vec<Content> {
                     .with_url_candidates(video_urls)
                     .with_cover_candidates(covers);
                 if let Some(duration) = image_video.duration {
-                    video = video.with_duration((duration / 1000).max(0) as u64);
+                    video = video.with_duration(whole_seconds(duration));
                 }
                 if let Some(bgm_url) = bgm_urls.first() {
                     video.audio_url = Some(bgm_url.clone());
@@ -484,7 +489,7 @@ fn build_aweme_video_contents(item: &AwemeDetail) -> Vec<Content> {
                     .as_ref()
                     .and_then(|cover| cover.url_list.as_deref()),
             ]);
-            let duration = video.duration.map(|duration| (duration / 1000) as u64);
+            let duration = video.duration.map(whole_seconds);
 
             let mut video = VideoContent::new()
                 .with_url_candidates(video_urls)
@@ -528,7 +533,7 @@ fn build_router_item_contents(item: &VideoItem) -> Vec<Content> {
                     .as_ref()
                     .and_then(|cover| cover.url_list.as_deref()),
             );
-            let duration = video_info.duration.map(|duration| (duration / 1000) as u64);
+            let duration = video_info.duration.map(whole_seconds);
 
             let mut video = VideoContent::new()
                 .with_url_candidates(video_urls)
@@ -746,6 +751,27 @@ mod tests {
                 "https://sf11.douyinstatic.com/bgm.mp3",
             ]
         );
+    }
+
+    #[test]
+    fn negative_durations_become_zero() {
+        let detail: AwemeDetail = serde_json::from_str(
+            r#"{"video": {"duration": -1000, "play_addr": {"uri": "video-uri"}}}"#,
+        )
+        .unwrap();
+        let share_page: VideoItem = serde_json::from_str(
+            r#"{"video": {"duration": -1000, "play_addr": {"url_list": ["https://a.example/v"]}}}"#,
+        )
+        .unwrap();
+        for result in [
+            build_aweme_result(&detail),
+            build_router_item_result(&share_page),
+        ] {
+            let [Content::Video(video)] = result.contents.as_slice() else {
+                panic!("expected one video: {:?}", result.contents);
+            };
+            assert_eq!(video.duration, Some(0));
+        }
     }
 
     #[test]

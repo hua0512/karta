@@ -8,7 +8,7 @@
 
 轻快好用的多平台社媒链接解析 QQ 机器人（OneBot V11）与命令行工具，开箱支持 **16 大主流平台**。
 
-[![Version](https://img.shields.io/badge/Version-v0.1.0-f97316?style=flat-square)](https://github.com/hua0512/karta/releases)
+[![Version](https://img.shields.io/github/v/release/hua0512/karta?style=flat-square&label=Version&color=f97316)](https://github.com/hua0512/karta/releases)
 [![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white)](docs/zh/deployment.md)
 [![Platforms](https://img.shields.io/badge/支持平台-16_个主流平台-10b981?style=flat-square)](#supported-platforms)
 [![Docs](https://img.shields.io/badge/中文文档-在线阅读-f59e0b?style=flat-square&logo=bookstack&logoColor=white)](https://hua0512.github.io/karta/zh/)

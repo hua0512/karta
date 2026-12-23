@@ -1,12 +1,12 @@
 //! Bilibili Bangumi request flow, episode selection, and [`ParseResult`] construction.
 
-use karta_core::Platform;
-use karta_core::data::{Content, ImageContent, ParseResult};
+use karta_core::data::{Content, ImageContent, ParseResult, VideoContent};
 use karta_core::error::{ParserError, Result};
+use karta_core::{Platform, deadline};
 
 use super::BilibiliParser;
-use super::api::{BangumiEpisode, BangumiResponse, BangumiSeason, StreamInfo};
-use super::stream::{StreamOptions, build_video_content_from_stream};
+use super::api::{BangumiEpisode, BangumiSeason, StreamInfo};
+use super::stream::build_video_content_from_stream;
 
 /// Bangumi season info (PGC)
 const API_BANGUMI_INFO: &str = "https://api.bilibili.com/pgc/view/web/season";
@@ -16,30 +16,10 @@ const API_BANGUMI_STREAM: &str = "https://api.bilibili.com/pgc/player/web/playur
 impl BilibiliParser {
     /// Parse Bangumi/PGC episode
     pub(super) async fn fetch_bangumi(&self, ep_id: &str) -> Result<ParseResult> {
-        let client = self.downloader.client();
-
-        // 1. Fetch season info to get episode metadata
-        let params = [("ep_id", ep_id)];
-        let season_resp: BangumiResponse<BangumiSeason> = client
-            .get(API_BANGUMI_INFO)
-            .headers(self.get_headers().await)
-            .query(&params)
-            .send()
+        let season: BangumiSeason = self
+            .get_api(API_BANGUMI_INFO, &[("ep_id", ep_id)])
             .await?
-            .json()
-            .await?;
-
-        if season_resp.code != 0 {
-            return Err(ParserError::Api {
-                code: season_resp.code,
-                message: season_resp.message.unwrap_or_default(),
-            });
-        }
-
-        let season = season_resp
-            .result
-            .ok_or_else(|| ParserError::ContentNotFound("Bangumi season not found".to_string()))?;
-
+            .into_data("Bangumi season")?;
         let episode = select_episode(&season, ep_id)?;
 
         if let Some(duration) = episode.duration_secs()
@@ -51,50 +31,48 @@ impl BilibiliParser {
                 limit = self.downloader.max_duration(),
                 "Bilibili bangumi episode exceeds duration limit; using cover only"
             );
-            return Ok(build_bangumi_result(
-                &season,
-                &episode,
-                ep_id,
-                None,
-                self.stream_options(),
-            ));
+            return Ok(build_bangumi_result(&season, &episode, ep_id, None));
         }
 
-        // 3. Fetch stream URL via PGC API
+        let video = match self.fetch_bangumi_stream(ep_id, &episode).await {
+            Ok(video) => Some(video),
+            // Usual for episodes that need a membership or are region-locked.
+            Err(e) => {
+                tracing::warn!(
+                    ep_id,
+                    error = %e,
+                    "Bilibili bangumi stream fetch failed; falling back to cover image"
+                );
+                None
+            }
+        };
+        Ok(build_bangumi_result(&season, &episode, ep_id, video))
+    }
+
+    async fn fetch_bangumi_stream(
+        &self,
+        ep_id: &str,
+        episode: &SelectedEpisode,
+    ) -> Result<VideoContent> {
         let qn = self.video_quality.qn().to_string();
         let cid = episode.cid.to_string();
-        let stream_params = [
+        let params = [
             ("ep_id", ep_id),
             ("cid", cid.as_str()),
             ("qn", qn.as_str()),
             ("fnval", "4048"),
             ("fourk", "1"),
         ];
-
-        let mut stream_resp: serde_json::Value = client
-            .get(API_BANGUMI_STREAM)
-            .headers(self.get_headers().await)
-            .query(&stream_params)
-            .send()
+        // A hanging request must leave time to answer with the cover instead.
+        let stream: StreamInfo = deadline::stage(2, self.get_api(API_BANGUMI_STREAM, &params))
             .await?
-            .json()
-            .await?;
-
-        // PGC stream response uses "result" key
-        let stream_data = match stream_resp.get_mut("result") {
-            Some(result) => result.take(),
-            None => stream_resp,
-        };
-
-        // Try to parse DASH streams from the result
-        let stream = serde_json::from_value::<StreamInfo>(stream_data).ok();
-        Ok(build_bangumi_result(
-            &season,
-            &episode,
-            ep_id,
-            stream.as_ref(),
+            .into_data("Bangumi stream")?;
+        build_video_content_from_stream(
+            &stream,
+            &episode.cover,
+            episode.duration_secs(),
             self.stream_options(),
-        ))
+        )
     }
 }
 
@@ -130,8 +108,7 @@ fn build_bangumi_result(
     season: &BangumiSeason,
     episode: &SelectedEpisode,
     ep_id: &str,
-    stream: Option<&StreamInfo>,
-    options: StreamOptions<'_>,
+    video: Option<VideoContent>,
 ) -> ParseResult {
     let mut result = ParseResult::new(Platform::Bilibili)
         .with_title(format!("{} - {}", season.title, episode.title))
@@ -145,17 +122,10 @@ fn build_bangumi_result(
         result = result.with_timestamp(ts);
     }
 
-    if let Some(stream) = stream {
-        let duration_secs = episode.duration_secs();
-        result.add_content(Content::Video(build_video_content_from_stream(
-            stream,
-            &episode.cover,
-            duration_secs,
-            options,
-        )));
-    } else {
-        result.add_content(Content::Image(ImageContent::new().with_url(&episode.cover)));
-    }
+    result.add_content(match video {
+        Some(video) => Content::Video(video),
+        None => Content::Image(ImageContent::new().with_url(&episode.cover)),
+    });
 
     result
 }

@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use wreq::header::HeaderValue;
+use serde::de::DeserializeOwned;
+use wreq::header::{HeaderValue, LOCATION};
+use wreq::redirect::Policy;
 
 use karta_core::Platform;
 use karta_core::constants::DEFAULT_USER_AGENT;
@@ -16,9 +18,8 @@ mod patterns;
 mod post;
 mod result;
 mod shortcode;
-mod story;
 
-use api::*;
+use api::{ReelMedia, StoriesResponse};
 use shortcode::generate_csrf_token;
 
 /// Embed page base URL (append `/{shortcode}/embed/captioned/`)
@@ -143,63 +144,121 @@ impl InstagramParser {
         }
     }
 
+    /// GET JSON from an API that needs the configured cookie.
+    async fn get_with_session<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
+        let response = self
+            .downloader
+            .client()
+            .get(url)
+            .headers(self.rest_headers())
+            .send()
+            .await?;
+        self.update_www_claim(&response);
+
+        // An expired session is refused or sent to the login page.
+        let status = response.status().as_u16();
+        let path = response.uri().path();
+        let sent_to_login = path.starts_with("/accounts/login") || path.starts_with("/challenge");
+        if sent_to_login || matches!(status, 401 | 403) {
+            tracing::warn!(
+                status,
+                "Instagram rejected instagram_cookie, which has probably expired"
+            );
+            return Err(ParserError::Api {
+                code: status.into(),
+                message: "Instagram rejected the configured cookie".to_string(),
+            });
+        }
+        http::checked_json(response).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Share links
+    // -----------------------------------------------------------------------
+
+    /// Resolve `instagram.com/share/...` to the shortcode of its post.
+    ///
+    /// Only a page navigation is redirected to the post, and an unknown link is
+    /// not redirected at all. The post page itself is of no use: it may ask for
+    /// a login.
+    async fn resolve_share(&self, link: &str) -> Result<String> {
+        let mut headers = self.headers();
+        headers.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+        headers.insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        let response = self
+            .downloader
+            .client()
+            .get(format!("https://www.{link}"))
+            .headers(headers)
+            .redirect(Policy::none())
+            .send()
+            .await?;
+
+        response
+            .headers()
+            .get(LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .and_then(shortcode_in_url)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ParserError::ContentNotFound("Instagram share link leads to no post".to_string())
+            })
+    }
+
     // -----------------------------------------------------------------------
     // Stories (requires cookie)
     // -----------------------------------------------------------------------
 
     async fn parse_story(&self, username: &str, story_id: &str) -> Result<ParseResult> {
-        let client = self.downloader.client();
-        let url = format!(
-            "https://www.instagram.com/stories/{}/{}/",
-            username, story_id
-        );
-
-        // First, resolve user ID from the username via the web profile page
+        // The stories API takes the numeric user ID, not the username.
         let user_id = self.resolve_user_id(username).await?;
-
-        let api_url = format!("{}?reel_ids={}&media_id={}", STORIES_API, user_id, story_id);
-
-        let response = client
-            .get(&api_url)
-            .headers(self.rest_headers())
-            .send()
+        let reel = self
+            .fetch_reel(&format!("{user_id}&media_id={story_id}"))
             .await?;
-        self.update_www_claim(&response);
-        http::check_status(&response)?;
 
-        let data: StoriesResponse = response.json().await.map_err(|e| {
-            ParserError::Parse(format!("Failed to parse Instagram stories response: {}", e))
-        })?;
-
-        let reel = data
-            .reels_media
-            .first()
-            .ok_or_else(|| ParserError::ContentNotFound("Story not found".to_string()))?;
-
-        // Find the specific story item
+        // The reel holds all current stories of the user. A missing one has
+        // expired, and none of the others is what was linked.
         let item = reel
             .items
             .iter()
-            .find(|i| i.pk.as_deref() == Some(story_id) || i.id.as_deref() == Some(story_id))
-            .or_else(|| reel.items.first())
-            .ok_or_else(|| ParserError::ContentNotFound("Story item not found".to_string()))?;
+            .find(|item| match &item.pk {
+                serde_json::Value::String(pk) => pk == story_id,
+                pk => pk.as_u64().is_some_and(|pk| story_id.parse() == Ok(pk)),
+            })
+            .ok_or_else(|| {
+                ParserError::ContentNotFound("Instagram story has expired".to_string())
+            })?;
 
-        Ok(story::build_story_result(reel, item, username, &url))
+        let url = format!("https://www.instagram.com/stories/{username}/{story_id}/");
+        Ok(result::build_story_result(&reel, item, &url))
+    }
+
+    async fn parse_highlight(&self, highlight_id: &str) -> Result<ParseResult> {
+        let reel = self
+            .fetch_reel(&format!("highlight%3A{highlight_id}"))
+            .await?;
+        let url = format!("https://www.instagram.com/stories/highlights/{highlight_id}/");
+        Ok(result::build_highlight_result(&reel, &url))
+    }
+
+    async fn fetch_reel(&self, reel_ids: &str) -> Result<ReelMedia> {
+        let data: StoriesResponse = self
+            .get_with_session(&format!("{STORIES_API}?reel_ids={reel_ids}"))
+            .await?;
+        data.reels_media
+            .into_iter()
+            .next()
+            .ok_or_else(|| ParserError::ContentNotFound("Instagram story not found".to_string()))
     }
 
     /// Resolve an Instagram username to a numeric user ID.
     async fn resolve_user_id(&self, username: &str) -> Result<String> {
-        let client = self.downloader.client();
-        let url = format!(
-            "https://www.instagram.com/api/v1/users/web_profile_info/?username={}",
-            username
-        );
-
-        let response = client.get(&url).headers(self.rest_headers()).send().await?;
-        self.update_www_claim(&response);
-        http::check_status(&response)?;
-
-        let data: serde_json::Value = response.json().await?;
+        let data: serde_json::Value = self
+            .get_with_session(&format!(
+                "{API_BASE}/users/web_profile_info/?username={username}"
+            ))
+            .await?;
         data.pointer("/data/user/id")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
@@ -207,6 +266,18 @@ impl InstagramParser {
                 ParserError::ContentNotFound(format!("Could not resolve user ID for @{}", username))
             })
     }
+}
+
+/// The shortcode in the path of a post or reel URL.
+fn shortcode_in_url(url: &str) -> Option<&str> {
+    let mut segments = url.split(['?', '#']).next()?.split('/');
+    segments.find(|segment| matches!(*segment, "p" | "reel" | "reels" | "tv"))?;
+    segments.next().filter(|code| {
+        !code.is_empty()
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -231,9 +302,17 @@ impl Parser for InstagramParser {
         );
 
         match match_result.pattern {
-            "instagram_post" => {
+            "instagram_post" | "instagram_reels" => {
                 let shortcode = match_result.require_group(1)?;
                 self.parse_post(shortcode).await
+            }
+            "instagram_share" => {
+                let shortcode = self.resolve_share(match_result.full_match).await?;
+                self.parse_post(&shortcode).await
+            }
+            "instagram_highlight" => {
+                let highlight_id = match_result.require_group(1)?;
+                self.parse_highlight(highlight_id).await
             }
             "instagram_story" => {
                 let username = match_result.require_group(1)?;

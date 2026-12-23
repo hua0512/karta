@@ -273,7 +273,7 @@ fn apply_media(result: &mut ParseResult, media_items: Vec<TweetMedia>) {
 // ---------------------------------------------------------------------------
 
 /// Deserialize a field that may be JSON `null` using `T::default()`.
-pub(super) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,

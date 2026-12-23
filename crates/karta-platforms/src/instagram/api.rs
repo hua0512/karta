@@ -1,6 +1,7 @@
-#![allow(dead_code)]
-
 use serde::Deserialize;
+use serde_json::Value;
+
+use crate::twitter::deserialize_null_default;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct EmbedContextWrapper {
@@ -17,12 +18,11 @@ pub(super) struct EmbedContext {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct MediaNode {
-    pub(super) __typename: Option<String>,
     #[serde(default)]
     pub(super) display_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) display_resources: Vec<DisplayResource>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) is_video: bool,
     #[serde(default)]
     pub(super) video_url: Option<String>,
@@ -31,7 +31,7 @@ pub(super) struct MediaNode {
     #[serde(default)]
     pub(super) taken_at_timestamp: Option<i64>,
     #[serde(default)]
-    pub(super) owner: Option<OwnerNode>,
+    pub(super) owner: Option<User>,
     #[serde(default)]
     pub(super) edge_media_to_caption: Option<EdgeContainer<CaptionNode>>,
     #[serde(default)]
@@ -40,8 +40,6 @@ pub(super) struct MediaNode {
     pub(super) edge_sidecar_to_children: Option<EdgeContainer<MediaNode>>,
     #[serde(default)]
     pub(super) commenter_count: Option<i64>,
-    #[serde(default)]
-    pub(super) accessibility_caption: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,22 +49,21 @@ pub(super) struct DisplayResource {
     pub(super) src: String,
 }
 
+/// An account, in every API shape.
 #[derive(Debug, Deserialize)]
-pub(super) struct OwnerNode {
+pub(super) struct User {
     #[serde(default)]
     pub(super) username: Option<String>,
     #[serde(default)]
     pub(super) full_name: Option<String>,
     #[serde(default)]
     pub(super) profile_pic_url: Option<String>,
-    #[serde(default)]
-    pub(super) is_verified: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(bound(deserialize = "T: serde::de::DeserializeOwned"))]
 pub(super) struct EdgeContainer<T> {
-    #[serde(default)]
+    #[serde(default = "Vec::new", deserialize_with = "deserialize_null_default")]
     pub(super) edges: Vec<EdgeNode<T>>,
 }
 
@@ -100,12 +97,16 @@ pub(super) struct GraphqlData {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ApiResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) items: Vec<ApiMediaItem>,
 }
 
+/// A post, a carousel slide or a story.
 #[derive(Debug, Deserialize)]
 pub(super) struct ApiMediaItem {
+    /// Numeric id, sent as a string or a number.
+    #[serde(default)]
+    pub(super) pk: Value,
     #[serde(default)]
     pub(super) media_type: Option<i32>,
     #[serde(default)]
@@ -113,11 +114,11 @@ pub(super) struct ApiMediaItem {
     #[serde(default)]
     pub(super) caption: Option<ApiCaption>,
     #[serde(default)]
-    pub(super) user: Option<ApiUser>,
+    pub(super) user: Option<User>,
     #[serde(default)]
     pub(super) image_versions2: Option<ImageVersions>,
     #[serde(default)]
-    pub(super) video_versions: Option<Vec<VideoVersion>>,
+    pub(super) video_versions: Option<Vec<MediaVersion>>,
     #[serde(default)]
     pub(super) video_duration: Option<f64>,
     #[serde(default)]
@@ -135,69 +136,31 @@ pub(super) struct ApiCaption {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct ApiUser {
-    #[serde(default)]
-    pub(super) username: Option<String>,
-    #[serde(default)]
-    pub(super) full_name: Option<String>,
-    #[serde(default)]
-    pub(super) profile_pic_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 pub(super) struct StoriesResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) reels_media: Vec<ReelMedia>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ReelMedia {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) items: Vec<ApiMediaItem>,
     #[serde(default)]
-    pub(super) items: Vec<StoryItem>,
+    pub(super) user: Option<User>,
+    /// Name of a highlight; absent for stories.
     #[serde(default)]
-    pub(super) user: Option<StoryUser>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct StoryUser {
-    #[serde(default)]
-    pub(super) username: Option<String>,
-    #[serde(default)]
-    pub(super) full_name: Option<String>,
-    #[serde(default)]
-    pub(super) profile_pic_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct StoryItem {
-    #[serde(default)]
-    pub(super) pk: Option<String>,
-    #[serde(default)]
-    pub(super) id: Option<String>,
-    #[serde(default)]
-    pub(super) taken_at: Option<i64>,
-    #[serde(default)]
-    pub(super) media_type: Option<i32>,
-    #[serde(default)]
-    pub(super) image_versions2: Option<ImageVersions>,
-    #[serde(default)]
-    pub(super) video_versions: Option<Vec<VideoVersion>>,
+    pub(super) title: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ImageVersions {
-    #[serde(default)]
-    pub(super) candidates: Vec<ImageCandidate>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) candidates: Vec<MediaVersion>,
 }
 
+/// One rendition of an image or a video.
 #[derive(Debug, Deserialize)]
-pub(super) struct ImageCandidate {
-    #[serde(default)]
-    pub(super) width: u32,
-    pub(super) url: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct VideoVersion {
+pub(super) struct MediaVersion {
     #[serde(default)]
     pub(super) width: u32,
     pub(super) url: String,

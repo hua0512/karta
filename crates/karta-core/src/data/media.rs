@@ -1,6 +1,11 @@
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use serde::Serialize;
+
+use crate::error::DownloadError;
 
 fn serialize_path_opt<S: serde::Serializer>(
     path: &Option<PathBuf>,
@@ -30,6 +35,10 @@ pub struct AudioContent {
     /// Local file path (after download)
     #[serde(serialize_with = "serialize_path_opt")]
     pub path: Option<PathBuf>,
+    /// How to obtain the file when no plain URL does. Takes precedence over
+    /// the URLs below.
+    #[serde(skip)]
+    pub deferred: Option<DeferredDownload>,
     /// Remote URL
     pub url: Option<String>,
     /// Alternate URLs for the same audio, in retry order.
@@ -49,6 +58,7 @@ impl AudioContent {
     pub fn new() -> Self {
         Self {
             path: None,
+            deferred: None,
             url: None,
             backup_urls: Vec::new(),
             duration: None,
@@ -77,6 +87,11 @@ impl AudioContent {
 
     pub fn with_path(mut self, path: PathBuf) -> Self {
         self.path = Some(path);
+        self
+    }
+
+    pub fn with_deferred(mut self, download: DeferredDownload) -> Self {
+        self.deferred = Some(download);
         self
     }
 
@@ -188,12 +203,50 @@ impl Default for ImageContent {
     }
 }
 
+type DownloadFn =
+    dyn Fn() -> BoxFuture<'static, Result<PathBuf, DownloadError>> + Send + Sync + 'static;
+
+/// A download that needs more than a URL, such as a yt-dlp run or a live
+/// recording.
+///
+/// Parsers attach one instead of downloading themselves: parsing has a short
+/// deadline and the card waits for it, while this runs afterwards with the
+/// time limit for media.
+#[derive(Clone)]
+pub struct DeferredDownload(Arc<DownloadFn>);
+
+impl DeferredDownload {
+    /// `start` is called once per reply that needs the file, so it should
+    /// return an already downloaded copy when there is one.
+    pub fn new<F, Fut>(start: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<PathBuf, DownloadError>> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(start())))
+    }
+
+    pub async fn run(&self) -> Result<PathBuf, DownloadError> {
+        (self.0)().await
+    }
+}
+
+impl fmt::Debug for DeferredDownload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeferredDownload")
+    }
+}
+
 /// Video content
 #[derive(Debug, Clone, Serialize)]
 pub struct VideoContent {
     /// Local file path (after download)
     #[serde(serialize_with = "serialize_path_opt")]
     pub path: Option<PathBuf>,
+    /// How to obtain the file when no plain URL does. Takes precedence over
+    /// the URLs below.
+    #[serde(skip)]
+    pub deferred: Option<DeferredDownload>,
     /// Remote URL
     pub url: Option<String>,
     /// Alternate URLs for the same combined stream, in retry order.
@@ -237,6 +290,7 @@ impl VideoContent {
     pub fn new() -> Self {
         Self {
             path: None,
+            deferred: None,
             url: None,
             backup_urls: Vec::new(),
             video_url: None,
@@ -356,6 +410,11 @@ impl VideoContent {
 
     pub fn with_path(mut self, path: PathBuf) -> Self {
         self.path = Some(path);
+        self
+    }
+
+    pub fn with_deferred(mut self, download: DeferredDownload) -> Self {
+        self.deferred = Some(download);
         self
     }
 

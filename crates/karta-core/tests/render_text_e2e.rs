@@ -4,7 +4,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use karta_core::data::{AudioContent, Author, Content, ImageContent, VideoContent};
+use karta_core::data::{
+    AudioContent, Author, Content, GraphicsContent, ImageContent, VideoContent,
+};
 use karta_core::message::{MessageSegment, RenderOutput, SegmentType};
 use karta_core::{Config, DownloadError, ParseResult, Platform};
 use serde_json::json;
@@ -127,6 +129,10 @@ async fn text_render_downloads_media_and_degrades_failures() {
         .reply(Reply::ok().body("abc").truncated(10));
     fake.route("upos.bilivideo.com", "GET", "/audio.m4a")
         .reply(Reply::ok().body("audio"));
+    fake.route(cdn, "GET", "/bfs/cover.jpg")
+        .reply(Reply::ok().body("cover"));
+    fake.route("upos.bilivideo.com", "GET", "/repost.mp4")
+        .reply(Reply::ok().body("video-r"));
     let backup = fake
         .route("upos-backup.bilivideo.com", "GET", "/video.mp4")
         .reply(Reply::ok().body("video"));
@@ -178,9 +184,17 @@ async fn text_render_downloads_media_and_degrades_failures() {
             ParseResult::new(Platform::Douyin)
                 .with_author(Author::new("原作者"))
                 .with_title("原标题")
+                .with_text("原文")
                 .with_url(REPOST_LINK)
-                .with_content(Content::Image(
-                    ImageContent::new().with_url("https://p3.douyinpic.com/r.jpg"),
+                .with_content(Content::Video(
+                    VideoContent::new().with_url("https://upos.bilivideo.com/repost.mp4"),
+                ))
+                .with_content(Content::Graphics(
+                    GraphicsContent::new()
+                        .with_description("图集说明")
+                        .with_images(vec![
+                            ImageContent::new().with_url("https://p3.douyinpic.com/r.jpg"),
+                        ]),
                 )),
         );
     let parser = Arc::new(bilibili_parser().returning(result));
@@ -192,9 +206,8 @@ async fn text_render_downloads_media_and_degrades_failures() {
         .unwrap()
         .expect("link matches the fake parser");
 
-    let header = format!(
-        "text [Bilibili] @UP主 | 标题\n播放: 100\n链接: {LINK}\n\n转发自:\n  [抖音] @原作者 | 原标题\n  链接: {REPOST_LINK}"
-    );
+    let header = format!("text [Bilibili] @UP主 | 标题\n播放: 100\n链接: {LINK}");
+    let repost = format!("text 转发自:\n[抖音] @原作者 | 原标题\n链接: {REPOST_LINK}");
     assert_eq!(
         describe_outputs(&outputs, app.data_path()),
         [
@@ -202,17 +215,21 @@ async fn text_render_downloads_media_and_degrades_failures() {
             // Top-level text goes first when no content carries text.
             "text 正文",
             "image file image-a",
-            // Failed image downloads degrade to the remote URL.
-            &format!("image url https://{cdn}/bfs/gone.jpg"),
-            &format!("image url https://{cdn}/bfs/empty.jpg"),
-            &format!("image url https://{cdn}/bfs/cut.jpg"),
+            // The reposted post follows with everything it contains.
+            repost.as_str(),
+            "text 原文",
+            "text 图集说明",
+            "image file image-r",
+            // Failed downloads are reported, not passed on as dead links.
+            "text 3 张图片下载失败。",
+            // Audio and video come last, in content order.
             "audio file audio",
             // The refused primary falls back to the backup URL.
             "video file video",
             // No candidate works: the text path shows the cover instead.
-            &format!("image url https://{cdn}/bfs/cover.jpg"),
-            // Repost images follow the main contents.
-            "image file image-r",
+            "image file cover",
+            "text 视频下载失败，已跳过发送。",
+            "video file video-r",
         ]
     );
 
@@ -234,7 +251,7 @@ async fn text_render_downloads_media_and_degrades_failures() {
     // Only complete downloads are cached; failed ones leave no file and no
     // `.part` behind.
     let cached = app.cache_entries();
-    assert_eq!(cached.len(), 4, "{cached:?}");
+    assert_eq!(cached.len(), 6, "{cached:?}");
     assert!(
         cached.iter().all(|name| !name.ends_with(".part")),
         "{cached:?}"

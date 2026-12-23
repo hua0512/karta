@@ -7,14 +7,17 @@
 
 mod common;
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::*;
-use karta_core::ParserError;
-use karta_core::data::{AudioContent, Content, ImageContent, VideoContent};
+use karta_core::data::{AudioContent, Content, DeferredDownload, ImageContent, VideoContent};
+use karta_core::{ParseResult, ParserError, Platform};
 use serde_json::json;
 use test_harness::onebot::{ApiReply, FakeBot, SELF_ID, group_msg, private_msg};
-use test_harness::{FakeUpstream, Reply, TempApp};
+use test_harness::{FakeParser, FakeUpstream, Reply, TempApp, WAIT};
+use tokio::sync::Notify;
 
 #[tokio::test]
 async fn group_link_acks_replies_then_reacts_success() {
@@ -405,11 +408,11 @@ async fn forward_all_messages_keeps_audio_and_uploaded_video_standalone() {
 }
 
 #[tokio::test]
-async fn image_mode_drops_unreachable_image_instead_of_forwarding_dead_url() {
+async fn image_mode_reports_an_unreachable_image_instead_of_forwarding_its_url() {
     // Mirrors the live-room failure: image mode + download_media +
     // forward_contents where the single cover image cannot be downloaded.
-    // The rendered card is delivered cleanly without sending a doomed forward
-    // request containing the dead remote URL.
+    // Its URL must not go into a forward request, which would fail as a whole;
+    // the sender is told about it instead.
     let result = bili_result("unreachable cover").with_content(Content::Image(
         ImageContent::new().with_url("http://127.0.0.1:1/dead-cover.jpg"),
     ));
@@ -428,18 +431,193 @@ async fn image_mode_drops_unreachable_image_instead_of_forwarding_dead_url() {
     let event = group_msg(100, 200, BILI_LINK);
     let id = message_id(&event);
     adapter
-        .push_and_wait_reaction(event, REACTION_SUCCESS)
+        .push_and_wait_reaction(event, REACTION_FAILURE)
         .await;
 
     let sends = adapter.bot.calls_of("send_msg");
-    assert_eq!(sends.len(), 1, "{sends:#?}");
+    assert_eq!(sends.len(), 2, "{sends:#?}");
     assert_eq!(sends[0].params["message"][0]["type"], "image");
+    assert_eq!(sent_text(&sends[1]), "1 张图片下载失败。");
     assert!(
         adapter.bot.calls_of("send_group_forward_msg").is_empty(),
         "dead image URL must not trigger a forward send"
     );
     assert_eq!(
         reactions_for(&adapter.bot.calls(), id),
-        [REACTION_ACK, REACTION_SUCCESS]
+        [REACTION_ACK, REACTION_FAILURE]
+    );
+}
+
+/// A video whose download finishes once `release` is notified.
+fn slow_video(release: &Arc<Notify>) -> Content {
+    let release = release.clone();
+    let download = DeferredDownload::new(move || {
+        let release = release.clone();
+        async move {
+            release.notified().await;
+            Ok(PathBuf::from("/tmp/slow.mp4"))
+        }
+    });
+    Content::Video(VideoContent::new().with_deferred(download))
+}
+
+#[tokio::test]
+async fn slow_video_delays_neither_its_card_nor_other_links() {
+    let release = Arc::new(Notify::new());
+    let slow = Arc::new(
+        FakeParser::new(Platform::Bilibili, &[("bv", r"BV1xx411c7mD")])
+            .returning(bili_result("slow one").with_content(slow_video(&release))),
+    );
+    let quick = Arc::new(
+        FakeParser::new(Platform::Weibo, &[("weibo", r"weibo\.com/\d+")])
+            .returning(ParseResult::new(Platform::Weibo).with_title("quick one")),
+    );
+    let adapter = start(
+        json!({ "download_media": true, "max_concurrent_parses": 1 }),
+        vec![slow, quick],
+    )
+    .await;
+
+    let event = group_msg(100, 200, BILI_LINK);
+    let id = message_id(&event);
+    adapter.bot.push(event);
+    let card = adapter.bot.wait_for_call("send_msg", 1, WAIT).await;
+    assert!(sent_text(&card).contains("slow one"));
+
+    // The video still downloads, and the only parse slot is free again.
+    adapter
+        .push_and_wait_reaction(group_msg(100, 201, "https://weibo.com/1"), REACTION_SUCCESS)
+        .await;
+    assert_eq!(reactions_for(&adapter.bot.calls(), id), [REACTION_ACK]);
+
+    release.notify_one();
+    adapter.wait_reaction(id, REACTION_SUCCESS).await;
+    let sends = adapter.bot.calls_of("send_msg");
+    assert_eq!(sends.len(), 3, "{sends:#?}");
+    assert_eq!(sends[2].params["message"][0]["type"], "video");
+}
+
+#[tokio::test]
+async fn forward_all_messages_waits_for_the_video() {
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    let result = bili_result("with video").with_content(slow_video(&release));
+    let adapter = start(
+        json!({ "download_media": true, "forward_all_messages": true }),
+        vec![Arc::new(bili_parser().returning(result))],
+    )
+    .await;
+
+    adapter
+        .push_and_wait_reaction(group_msg(100, 200, BILI_LINK), REACTION_SUCCESS)
+        .await;
+
+    assert_eq!(adapter.bot.calls_of("send_group_forward_msg").len(), 1);
+    assert!(adapter.bot.calls_of("send_msg").is_empty());
+}
+
+#[tokio::test]
+async fn parser_panic_reacts_failure_and_later_links_still_work() {
+    let broken = Arc::new(
+        FakeParser::new(Platform::Weibo, &[("weibo", r"weibo\.com/\d+")])
+            .failing(|| -> ParserError { panic!("parser bug") }),
+    );
+    let working = Arc::new(bili_parser().returning(bili_result("fine")));
+    let adapter = start(json!({ "max_concurrent_parses": 1 }), vec![broken, working]).await;
+
+    adapter
+        .push_and_wait_reaction(group_msg(100, 200, "https://weibo.com/1"), REACTION_FAILURE)
+        .await;
+    adapter
+        .push_and_wait_reaction(group_msg(100, 200, BILI_LINK), REACTION_SUCCESS)
+        .await;
+}
+
+#[tokio::test]
+async fn whitelist_accepts_listed_users_and_listed_groups() {
+    let parser = Arc::new(bili_parser().returning(bili_result("t")));
+    let adapter = start(
+        json!({ "access_control": {
+            "enabled": true, "mode": "whitelist", "users": [200], "groups": [100],
+        }}),
+        vec![parser],
+    )
+    .await;
+
+    // Accepted: listed user anywhere, anyone in a listed group.
+    for event in [
+        private_msg(200, BILI_LINK),
+        group_msg(101, 200, BILI_LINK),
+        group_msg(100, 201, BILI_LINK),
+    ] {
+        adapter
+            .push_and_wait_reaction(event, REACTION_SUCCESS)
+            .await;
+    }
+    for event in [group_msg(101, 201, BILI_LINK), private_msg(201, BILI_LINK)] {
+        adapter
+            .assert_ignored(event, group_msg(100, 200, BILI_LINK))
+            .await;
+    }
+    // Admins are not locked out by a list that lacks them.
+    let reply = adapter.admin_command(admin_msg(None, "/status")).await;
+    assert!(!reply.is_empty());
+}
+
+#[tokio::test]
+async fn blacklisted_user_is_ignored_in_groups_too() {
+    let parser = Arc::new(bili_parser().returning(bili_result("t")));
+    let adapter = start(
+        json!({ "access_control": {
+            "enabled": true, "mode": "blacklist", "users": [200], "groups": [101],
+        }}),
+        vec![parser],
+    )
+    .await;
+
+    for event in [
+        group_msg(100, 200, BILI_LINK),
+        private_msg(200, BILI_LINK),
+        group_msg(101, 201, BILI_LINK),
+    ] {
+        adapter
+            .assert_ignored(event, group_msg(100, 201, BILI_LINK))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn user_over_the_rate_limit_is_ignored() {
+    let parser = Arc::new(bili_parser().returning(bili_result("t")));
+    let adapter = start(json!({ "user_parses_per_minute": 1 }), vec![parser]).await;
+
+    adapter
+        .push_and_wait_reaction(group_msg(100, 200, BILI_LINK), REACTION_SUCCESS)
+        .await;
+    adapter
+        .assert_ignored(
+            group_msg(100, 200, BILI_LINK),
+            group_msg(100, 201, BILI_LINK),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn invalid_config_keeps_the_plugin_from_answering() {
+    let app = TempApp::new(json!({}));
+    let config = app.data_path().join("config.json");
+    std::fs::write(&config, "{ \"max_size\": ").unwrap();
+    let parser = Arc::new(bili_parser().returning(bili_result("t")));
+    let bot = start_on(&app, vec![parser.clone()]).await;
+
+    bot.push(group_msg(100, 200, BILI_LINK));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert!(bot.calls().is_empty(), "{:#?}", bot.calls());
+    assert_eq!(parser.calls(), 0);
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "{ \"max_size\": ",
+        "the operator's file is left for them to fix"
     );
 }

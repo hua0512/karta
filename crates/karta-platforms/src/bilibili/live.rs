@@ -1,9 +1,17 @@
 //! Bilibili live room request flow and [`ParseResult`] construction.
 
-use karta_core::Platform;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use karta_core::constants::DEFAULT_USER_AGENT;
-use karta_core::data::{Author, Content, ImageContent, ParseResult, VideoContent};
-use karta_core::error::{ParserError, Result};
+use karta_core::data::{
+    Author, Content, DeferredDownload, ImageContent, ParseResult, VideoContent,
+};
+use karta_core::download::SharedDownloader;
+use karta_core::error::{DownloadError, ParserError, Result};
+use karta_core::{Platform, deadline, http};
+use tokio::sync::Mutex;
+use wreq::header::HeaderMap;
 
 use super::BilibiliParser;
 use super::api::{ApiResponse, LiveAnchorInfo, LivePlayUrl, LiveRoomInfo};
@@ -17,107 +25,118 @@ const API_LIVE_PLAY_URL: &str = "https://api.live.bilibili.com/room/v1/Room/play
 impl BilibiliParser {
     /// Parse live room
     pub(super) async fn fetch_live(&self, room_id: &str) -> Result<ParseResult> {
-        let client = self.downloader.client();
-
         let params = [("room_id", room_id)];
-
-        let response: ApiResponse<LiveRoomInfo> = client
-            .get(API_LIVE_INFO)
-            .headers(self.get_headers().await)
-            .query(&params)
-            .send()
+        let room: LiveRoomInfo = self
+            .get_api(API_LIVE_INFO, &params)
             .await?
-            .json()
-            .await?;
+            .into_data("Live room data")?;
 
-        if response.code != 0 {
-            return Err(ParserError::Api {
-                code: response.code,
-                message: response.message.unwrap_or_default(),
-            });
-        }
+        let anchor = deadline::stage(2, async {
+            self.get_api(API_LIVE_ANCHOR_INFO, &params)
+                .await?
+                .into_data::<LiveAnchorInfo>("Live anchor data")
+        });
+        let anchor = match anchor.await {
+            Ok(anchor) => Some(anchor),
+            Err(e) => {
+                tracing::warn!(room_id, error = %e, "Live anchor lookup failed; leaving it out");
+                None
+            }
+        };
 
-        let room = response
-            .data
-            .ok_or_else(|| ParserError::ContentNotFound("Live room data not found".to_string()))?;
-
-        // Fetch anchor info
-        let anchor_response: ApiResponse<LiveAnchorInfo> = client
-            .get(API_LIVE_ANCHOR_INFO)
-            .headers(self.get_headers().await)
-            .query(&params)
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        let mut result = build_live_result(&room, anchor_response.data.as_ref());
+        let mut result = build_live_result(&room, anchor.as_ref());
 
         // Only a running broadcast has a pullable stream.
         if self.live_record_seconds > 0 && room.live_status == 1 {
-            match self.record_live_clip(room.room_id).await {
-                Ok(path) => result.add_content(Content::Video(
-                    VideoContent::new()
-                        .with_path(path)
-                        .with_duration(self.live_record_seconds),
-                )),
-                Err(e) => tracing::warn!(
-                    room_id = room.room_id,
-                    error = %e,
-                    "Failed to record a live clip; sending room info only"
-                ),
-            }
+            let clip = LiveClip {
+                downloader: self.downloader.clone(),
+                headers: self.get_headers().await,
+                room_id: room.room_id,
+                seconds: self.live_record_seconds,
+            };
+            result.add_content(Content::Video(
+                VideoContent::new()
+                    .with_duration(clip.seconds)
+                    .with_deferred(clip.into_download()),
+            ));
         }
 
         Ok(result)
     }
+}
 
-    /// Record the configured number of seconds from a live room's stream.
-    async fn record_live_clip(&self, room_id: i64) -> Result<std::path::PathBuf> {
-        let client = self.downloader.client();
+/// A clip to record from a running broadcast.
+struct LiveClip {
+    downloader: SharedDownloader,
+    /// Headers for the stream URL lookup.
+    headers: HeaderMap,
+    room_id: i64,
+    seconds: u64,
+}
 
-        let room = room_id.to_string();
+impl LiveClip {
+    /// Record once and reuse the file: every lookup returns another stream
+    /// URL, so the downloader's cache cannot recognise the clip.
+    fn into_download(self) -> DeferredDownload {
+        let clip = Arc::new(self);
+        let recorded = Arc::new(Mutex::new(None::<PathBuf>));
+        DeferredDownload::new(move || {
+            let (clip, recorded) = (clip.clone(), recorded.clone());
+            async move {
+                let mut recorded = recorded.lock().await;
+                // The media cache may have dropped the file since.
+                if let Some(path) = recorded.as_ref().filter(|path| path.is_file()) {
+                    return Ok(path.clone());
+                }
+                let path = clip.record().await.map_err(|e| match e {
+                    ParserError::Download(e) => e,
+                    other => DownloadError::Parse(other.to_string()),
+                })?;
+                *recorded = Some(path.clone());
+                Ok(path)
+            }
+        })
+    }
+
+    async fn record(&self) -> Result<PathBuf> {
+        let room = self.room_id.to_string();
         let params = [
             ("cid", room.as_str()),
             ("qn", "0"),
             ("platform", "web"),
             ("https_url_req", "1"),
         ];
-
-        let response: ApiResponse<LivePlayUrl> = client
+        let response = self
+            .downloader
+            .client()
             .get(API_LIVE_PLAY_URL)
-            .headers(self.get_headers().await)
+            .headers(self.headers.clone())
             .query(&params)
             .send()
-            .await?
-            .json()
             .await?;
+        let play: LivePlayUrl = http::checked_json::<ApiResponse>(response)
+            .await?
+            .into_data("Live stream data")?;
 
-        if response.code != 0 {
-            return Err(ParserError::Api {
-                code: response.code,
-                message: response.message.unwrap_or_default(),
-            });
-        }
-
-        let stream_url = response
-            .data
-            .and_then(|play| play.durl.into_iter().next())
+        let stream_url = play
+            .durl
+            .into_iter()
             .map(|durl| durl.url)
-            .filter(|url| !url.is_empty())
+            .find(|url| !url.is_empty())
             .ok_or_else(|| ParserError::ContentNotFound("Live stream URL not found".to_string()))?;
 
-        self.downloader
+        let path = self
+            .downloader
             .download_stream_segment(
                 &stream_url,
-                self.live_record_seconds,
+                self.seconds,
                 Some(&[
                     ("Referer", "https://live.bilibili.com/"),
                     ("User-Agent", DEFAULT_USER_AGENT),
                 ]),
             )
-            .await
-            .map_err(ParserError::Download)
+            .await?;
+        Ok(path)
     }
 }
 

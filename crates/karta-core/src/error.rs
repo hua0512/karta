@@ -1,11 +1,14 @@
 use thiserror::Error;
 
 use crate::constants::Platform;
+use crate::http::guard::BlockedAddress;
 
 #[derive(Error, Debug)]
 pub enum ParserError {
+    /// Convert with `From`/`?`, which drops the request URL: its query can
+    /// carry credentials and device ids, and errors end up in logs.
     #[error("HTTP request failed: {0}")]
-    Http(#[from] wreq::Error),
+    Http(#[source] wreq::Error),
 
     #[error("JSON parsing failed: {0}")]
     Json(#[from] serde_json::Error),
@@ -49,6 +52,12 @@ pub enum ParserError {
     },
 }
 
+impl From<wreq::Error> for ParserError {
+    fn from(error: wreq::Error) -> Self {
+        Self::Http(error.without_uri())
+    }
+}
+
 impl ParserError {
     /// A user-facing explanation when a configured media limit rejects a request.
     pub fn limit_notice(&self) -> Option<String> {
@@ -83,8 +92,13 @@ impl<T> ResultExt<T> for Result<T> {
 
 #[derive(Error, Debug)]
 pub enum DownloadError {
+    /// Convert with `From`/`?`, which drops the request URL (see
+    /// [`ParserError::Http`]).
     #[error("HTTP request failed: {0}")]
-    Http(#[from] wreq::Error),
+    Http(#[source] wreq::Error),
+
+    #[error("Refused to connect: {0}")]
+    Blocked(#[from] BlockedAddress),
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -117,6 +131,12 @@ pub enum DownloadError {
     Parse(String),
 }
 
+impl From<wreq::Error> for DownloadError {
+    fn from(error: wreq::Error) -> Self {
+        Self::Http(error.without_uri())
+    }
+}
+
 impl DownloadError {
     /// A user-facing explanation that does not expose upstream URLs or errors.
     pub fn limit_notice(&self) -> Option<String> {
@@ -126,7 +146,7 @@ impl DownloadError {
                 *limit as f64 / (1024.0 * 1024.0)
             )),
             Self::DurationTooLong { limit, .. } => {
-                Some(format!("视频超过时长限制（上限 {limit} 秒），已跳过发送。"))
+                Some(format!("媒体超过时长限制（上限 {limit} 秒），已跳过发送。"))
             }
             _ => None,
         }
@@ -141,7 +161,12 @@ impl DownloadError {
     pub fn is_retriable(&self) -> bool {
         matches!(
             self,
-            Self::Http(_) | Self::Io(_) | Self::Timeout | Self::ZeroSize | Self::Incomplete(_)
+            Self::Http(_)
+                | Self::Blocked(_)
+                | Self::Io(_)
+                | Self::Timeout
+                | Self::ZeroSize
+                | Self::Incomplete(_)
         )
     }
 }

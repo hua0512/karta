@@ -6,11 +6,12 @@ use crate::cache::Cache;
 use crate::config::Config;
 use crate::constants::Platform;
 use crate::data::ParseResult;
+use crate::deadline;
 use crate::download::StreamDownloader;
-use crate::error::{ParserError, Result};
+use crate::error::Result;
 use crate::message::RenderOutput;
 use crate::parser::{Parser, ParserRegistry};
-use crate::render::{Renderer, get_renderer};
+use crate::render::{Rendered, Renderer, get_renderer};
 
 /// How long a cached [`ParseResult`] stays valid.
 ///
@@ -96,24 +97,8 @@ impl ParserEngine {
 
         // Parse the content
         tracing::debug!(key = %cache_key, "Cache miss, parsing");
-        let parse_future = parser.parse(match_result);
-        let mut result = if self.config.parse_timeout > 0 {
-            tokio::time::timeout(Duration::from_secs(self.config.parse_timeout), parse_future)
-                .await
-                .map_err(|_| {
-                    tracing::warn!(
-                        platform = %parser.platform(),
-                        key = %cache_key,
-                        timeout = self.config.parse_timeout,
-                        "Parse timed out"
-                    );
-                    ParserError::Timeout {
-                        seconds: self.config.parse_timeout,
-                    }
-                })??
-        } else {
-            parse_future.await?
-        };
+        let mut result =
+            deadline::scope(self.config.parse_deadline(), parser.parse(match_result)).await?;
         result.normalize_tags();
         tracing::debug!(
             platform = %result.platform,
@@ -129,15 +114,27 @@ impl ParserEngine {
         Ok(Some(result))
     }
 
-    /// Render a parse result into deliverable outputs
-    pub async fn render(&self, result: &ParseResult) -> Result<Vec<RenderOutput>> {
+    /// Render a parse result, leaving its audio and video to be fetched by
+    /// the caller once the rest is sent.
+    ///
+    /// Bounded by `parse_timeout`; each pending file has `media_timeout`.
+    pub async fn render_parts(&self, result: &ParseResult) -> Result<Rendered> {
         tracing::debug!(
             platform = %result.platform,
             contents = result.contents.len(),
             "Rendering"
         );
-        let messages = self.renderer.render(result, &self.downloader).await?;
-        Ok(messages)
+        deadline::scope(self.config.parse_deadline(), async {
+            Ok(self.renderer.render(result, &self.downloader).await?)
+        })
+        .await
+    }
+
+    /// Render a parse result completely, including its audio and video.
+    pub async fn render(&self, result: &ParseResult) -> Result<Vec<RenderOutput>> {
+        let Rendered { mut ready, pending } = self.render_parts(result).await?;
+        ready.extend(pending.resolve().await);
+        Ok(ready)
     }
 
     /// Parse and render in one call
@@ -146,6 +143,13 @@ impl ParserEngine {
             Some(result) => Ok(Some(self.render(&result).await?)),
             None => Ok(None),
         }
+    }
+
+    /// The link `parse` would act on, with its platform. Messages containing
+    /// the same link get the same result, whatever else they say.
+    pub fn match_link(&self, text: &str) -> Option<(Platform, String)> {
+        let (parser, matched) = self.registry.search(text)?;
+        Some((parser.platform(), matched.full_match.to_string()))
     }
 
     /// Check whether any parser pattern matches, without extracting captures.

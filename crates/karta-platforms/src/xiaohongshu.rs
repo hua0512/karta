@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use wreq::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER};
-use wreq::redirect::Policy;
 use wreq_util::Emulation;
 
 use karta_core::Platform;
 use karta_core::constants::DEFAULT_USER_AGENT;
 use karta_core::data::ParseResult;
+use karta_core::deadline;
 use karta_core::download::SharedDownloader;
 use karta_core::error::{ParserError, Result};
 use karta_core::http;
@@ -19,9 +19,12 @@ mod state;
 /// Note id inside an interstitial's `redirectPath` target: `/item/<id>`,
 /// `/explore/<id>`, or a `noteId=` query param.
 static REDIRECT_NOTE_ID_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"/(?:item|explore)/([0-9a-fA-F]+)|noteId=(\w+)")
+    regex::Regex::new(r"(?:/(?:item|explore)/|noteId=)([0-9a-fA-F]+)")
         .expect("valid captcha note id regex")
 });
+
+/// The site and its international edition, which it redirects to outside China.
+const SITES: [&str; 2] = ["xiaohongshu.com", "rednote.com"];
 
 /// Xiaohongshu parser
 pub struct XiaohongshuParser {
@@ -72,11 +75,6 @@ impl XiaohongshuParser {
             REFERER,
             HeaderValue::from_static("https://www.xiaohongshu.com/"),
         );
-        if let Some(cookie) = &self.cookie
-            && let Ok(value) = HeaderValue::from_str(cookie)
-        {
-            headers.insert(COOKIE, value);
-        }
         headers.insert(
             ORIGIN,
             HeaderValue::from_static("https://www.xiaohongshu.com"),
@@ -104,13 +102,19 @@ impl XiaohongshuParser {
 
     async fn parse_short_url(&self, full_match: &str) -> Result<ParseResult> {
         let url = format!("https://{}", full_match);
+        // Without the login cookie: the short-link host is another site.
         let response = self
             .mobile_request(&url)
-            .redirect(Policy::limited(10))
+            .redirect(http::guard::redirect_policy(10))
             .send()
             .await?;
         http::check_status(&response)?;
         let final_url = response.uri().to_string();
+        if !is_on_site(&final_url) {
+            return Err(ParserError::PatternNotMatched(
+                "Xiaohongshu short link leads to another site".to_string(),
+            ));
+        }
 
         // Login and captcha interstitials stash the real note URL and its
         // access token in `redirectPath`; recover them before rejecting access.
@@ -137,7 +141,7 @@ impl XiaohongshuParser {
                 // already-fetched HTML so an explore failure can reuse it instead
                 // of issuing a duplicate discovery request.
                 let prefetched_discovery = if pattern.name == "discovery" {
-                    response.text().await.ok()
+                    deadline::stage(3, http::checked_text(response)).await.ok()
                 } else {
                     drop(response);
                     None
@@ -152,10 +156,9 @@ impl XiaohongshuParser {
             }
         }
 
-        Err(ParserError::PatternNotMatched(format!(
-            "Could not extract note ID from: {}",
-            final_url
-        )))
+        Err(ParserError::PatternNotMatched(
+            "Xiaohongshu short link does not lead to a note".to_string(),
+        ))
     }
 
     /// Parse note with fallback from explore to discovery mode.
@@ -165,26 +168,26 @@ impl XiaohongshuParser {
         query_params: Option<&str>,
         prefetched_discovery: Option<&str>,
     ) -> Result<ParseResult> {
-        // Try explore mode first
-        match self.parse_note_explore(note_id, query_params).await {
-            Ok(result) => Ok(result),
-            Err(e) => {
-                tracing::debug!("Explore mode failed: {}, trying discovery mode", e);
-                if let Some(html) = prefetched_discovery {
-                    match self.parse_initial_state(html, note_id, ParseMode::Discovery) {
-                        Ok(result) => return Ok(result),
-                        Err(parse_err) => {
-                            tracing::debug!(
-                                "Prefetched discovery HTML failed to parse: {}, refetching",
-                                parse_err
-                            );
+        let explore = self.parse_note_explore(note_id, query_params);
+        let result = match deadline::stage(2, explore).await {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::debug!(note_id, %error, "Explore mode failed, trying discovery mode");
+                let prefetched = prefetched_discovery
+                    .map(|html| self.parse_initial_state(html, note_id, ParseMode::Discovery));
+                match prefetched {
+                    Some(Ok(result)) => result,
+                    prefetched => {
+                        if let Some(Err(error)) = prefetched {
+                            tracing::debug!(note_id, %error, "Prefetched discovery page is unusable");
                         }
+                        let discovery = self.parse_note_discovery(note_id, query_params);
+                        deadline::stage(1, discovery).await?
                     }
                 }
-                // Fallback to discovery mode
-                self.parse_note_discovery(note_id, query_params).await
             }
-        }
+        };
+        Ok(result.with_url(note_url(note_id, query_params)))
     }
 
     /// Parse note using explore page (desktop)
@@ -207,9 +210,7 @@ impl XiaohongshuParser {
             .await?;
 
         check_access_url(&response.uri().to_string())?;
-        http::check_status(&response)?;
-
-        let html = response.text().await?;
+        let html = http::checked_text(response).await?;
         self.parse_initial_state(&html, note_id, ParseMode::Explore)
     }
 
@@ -227,12 +228,14 @@ impl XiaohongshuParser {
         } else {
             format!("https://www.xiaohongshu.com/discovery/item/{}", note_id)
         };
-        let response = self.mobile_request(&url).send().await?;
+        let mut request = self.mobile_request(&url);
+        if let Some(Ok(cookie)) = self.cookie.as_deref().map(HeaderValue::from_str) {
+            request = request.header(COOKIE, cookie);
+        }
+        let response = request.send().await?;
 
         check_access_url(&response.uri().to_string())?;
-        http::check_status(&response)?;
-
-        let html = response.text().await?;
+        let html = http::checked_text(response).await?;
         self.parse_initial_state(&html, note_id, ParseMode::Discovery)
     }
 
@@ -265,6 +268,36 @@ impl XiaohongshuParser {
                 match_result.pattern
             ))),
         }
+    }
+}
+
+fn is_on_site(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    url.host_str().is_some_and(|host| {
+        SITES.iter().any(|site| {
+            host.strip_suffix(site)
+                .is_some_and(|subdomain| subdomain.is_empty() || subdomain.ends_with('.'))
+        })
+    })
+}
+
+/// Link to a note, keeping the access token it cannot be opened without but
+/// not the parameters that identify who shared it.
+fn note_url(note_id: &str, query_params: Option<&str>) -> String {
+    let access: Vec<String> = ["xsec_token", "xsec_source"]
+        .into_iter()
+        .filter_map(|name| {
+            let value = query_value(query_params?, name)?;
+            Some(format!("{name}={value}"))
+        })
+        .collect();
+    let url = format!("https://www.xiaohongshu.com/explore/{note_id}");
+    if access.is_empty() {
+        url
+    } else {
+        format!("{url}?{}", access.join("&"))
     }
 }
 
@@ -350,7 +383,7 @@ fn extract_from_redirect_url(url: &str) -> Option<(String, String)> {
     let redirect_path = percent_decode(query_value(query, "redirectPath")?);
 
     let caps = REDIRECT_NOTE_ID_RE.captures(&redirect_path)?;
-    let note_id = caps.get(1).or_else(|| caps.get(2))?.as_str().to_string();
+    let note_id = caps.get(1)?.as_str().to_string();
 
     let redirect_query = url_query(&redirect_path);
     let param = |name: &str| {

@@ -32,6 +32,10 @@ async fn mapp_short_link_resolves_to_the_status_api() {
         .expect("mapp link matches");
 
     assert_eq!(result.platform, Platform::Weibo);
+    assert_eq!(
+        result.url.as_deref(),
+        Some("https://m.weibo.cn/detail/PbQ9z1x2Y")
+    );
     assert_eq!(result.text.as_deref(), Some("分享几张美食照片~"));
     assert_eq!(
         result.author.as_ref().map(|a| a.name.as_str()),
@@ -84,6 +88,12 @@ async fn tv_link_mid_is_converted_to_the_status_id() {
         .unwrap()
         .expect("weibo tv link matches");
 
+    assert_eq!(
+        result.url.as_deref(),
+        Some("https://m.weibo.cn/detail/Nw48JySPy")
+    );
+    // Mon Oct 21 18:30:00 +0800 2024
+    assert_eq!(result.timestamp, Some(1_729_506_600));
     assert_eq!(result.text.as_deref(), Some("今天的落日真美"));
     assert_eq!(result.tags, ["旅行日记"]);
     let Some(Content::Video(video)) = result.contents.first() else {
@@ -187,6 +197,10 @@ async fn fid_video_posts_the_play_info_component_form() {
         .unwrap()
         .expect("fid link matches");
 
+    assert_eq!(
+        result.url.as_deref(),
+        Some("https://video.weibo.com/show?fid=1034:5012345678901234")
+    );
     assert_eq!(
         result.author.as_ref().map(|a| a.name.as_str()),
         Some("FID视频作者")
@@ -293,4 +307,100 @@ async fn risk_control_status_is_reported_as_blocked() {
     );
     assert_eq!(status.hits(), 1);
     fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn mapp_link_is_read_as_the_kind_of_page_it_leads_to() {
+    let cases = [
+        (
+            "https://weibo.com/ttarticle/p/show?id=2309404962180771742222",
+            "测试微博文章标题",
+        ),
+        ("https://video.weibo.com/show?fid=1034:5012345678901234", ""),
+        (
+            "https://weibo.com/tv/show/1034:4976424138313924?mid=4976424138313924",
+            "今天的落日真美",
+        ),
+    ];
+
+    for (target, expected) in cases {
+        let fake = FakeUpstream::start().await;
+        fake.route("mapp.api.weibo.cn", "GET", "/fx/8a7b6c5d4e3f.html")
+            .reply(Reply::redirect(target));
+        for host in ["weibo.com", "video.weibo.com"] {
+            fake.route_prefix(host, "GET", "/").reply(Reply::ok());
+        }
+        fake.route("card.weibo.com", "GET", "/article/m/aj/detail")
+            .reply(FIXTURES.json("weibo_article.json"));
+        fake.route("h5.video.weibo.com", "POST", "/api/component")
+            .reply(FIXTURES.json("weibo_fid_video.json"));
+        fake.route("m.weibo.cn", "GET", "/statuses/show?id=Nw48JySPy")
+            .reply(FIXTURES.json("weibo_status.json"));
+        let (_app, engine) = engine(&fake);
+
+        let result = engine
+            .parse("https://mapp.api.weibo.cn/fx/8a7b6c5d4e3f.html")
+            .await
+            .unwrap_or_else(|e| panic!("{target}: {e:?}"))
+            .expect("mapp link matches");
+
+        let shown = result.title.as_deref().or(result.text.as_deref());
+        assert_eq!(shown.unwrap_or_default(), expected, "{target}");
+        fake.assert_no_unmatched();
+    }
+}
+
+#[tokio::test]
+async fn repost_carries_its_own_link_and_time() {
+    let fake = FakeUpstream::start().await;
+    fake.route("m.weibo.cn", "GET", "/statuses/show?id=PbQ9z1x2Y")
+        .reply(Reply::ok().json(&json!({
+            "ok": 1,
+            "data": {
+                "bid": "PbQ9z1x2Y",
+                "text": "转发",
+                "created_at": "Mon Oct 21 18:31:00 +0800 2024",
+                "retweeted_status": {
+                    "bid": "Nw48JySPy",
+                    "text": "原文",
+                    "created_at": "Mon Oct 21 18:30:00 +0800 2024"
+                }
+            }
+        })));
+    let (_app, engine) = engine(&fake);
+
+    let result = engine
+        .parse("https://m.weibo.cn/detail/PbQ9z1x2Y")
+        .await
+        .unwrap()
+        .expect("weibo detail link matches");
+
+    assert_eq!(result.timestamp, Some(1_729_506_660));
+    let repost = result.repost.as_deref().expect("repost");
+    assert_eq!(repost.text.as_deref(), Some("原文"));
+    assert_eq!(
+        repost.url.as_deref(),
+        Some("https://m.weibo.cn/detail/Nw48JySPy")
+    );
+    assert_eq!(repost.timestamp, Some(1_729_506_600));
+}
+
+#[tokio::test]
+async fn unavailable_status_reports_why() {
+    let fake = FakeUpstream::start().await;
+    fake.route("m.weibo.cn", "GET", "/statuses/show?id=PbQ9z1x2Y")
+        .reply(Reply::ok().json(&json!({
+            "ok": 0, "errno": "20170", "msg": "由于博主设置，目前内容暂不可见。"
+        })));
+    let (_app, engine) = engine(&fake);
+
+    let err = engine
+        .parse("https://m.weibo.cn/detail/PbQ9z1x2Y")
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, ParserError::ContentNotFound(why) if why.contains("暂不可见")),
+        "{err:?}"
+    );
 }

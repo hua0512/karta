@@ -1,20 +1,24 @@
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use karta_core::config::DouyinMobileConfig;
+use karta_core::config::{DouyinMobileConfig, atomic_write_private};
 use karta_core::error::{ParserError, Result};
 use karta_core::http;
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
 use wreq::header::{HeaderMap, HeaderValue};
 
 use super::{DouyinParser, signing};
+
+/// Refusals in a row before a registered identity is replaced. One refusal
+/// can also mean that the item itself is restricted.
+const MAX_REFUSALS: u32 = 3;
 
 #[derive(Default)]
 pub(in crate::douyin) struct RegistrationState {
     identity: Option<DouyinMobileConfig>,
     loaded: bool,
     retry_after: Option<Instant>,
+    refusals: u32,
 }
 
 pub(super) fn positive_id(value: &str) -> bool {
@@ -93,13 +97,45 @@ impl DouyinParser {
         state.retry_after = Some(Instant::now() + Duration::from_secs(60));
         let identity = self.register_mobile(profile).await?;
         if let Some(path) = self.mobile_cache_path.as_deref()
-            && let Err(error) = persist(path, &identity).await
+            && let Err(error) = persist(path, &identity)
         {
             tracing::warn!(%error, "Douyin identity is usable in memory but could not be persisted");
         }
         state.identity = Some(identity.clone());
         state.retry_after = None;
+        state.refusals = 0;
         Ok(identity)
+    }
+
+    /// The registered identity still works.
+    pub(super) fn mobile_identity_accepted(&self) {
+        if let Ok(mut state) = self.mobile_registration.try_lock() {
+            state.refusals = 0;
+        }
+    }
+
+    /// The server refused `identity`. After [`MAX_REFUSALS`] in a row a
+    /// registered one is dropped, so the next request registers a new device
+    /// and overwrites the cached file.
+    pub(super) fn mobile_identity_refused(&self, identity: &DouyinMobileConfig) {
+        // Whoever holds the lock is loading or replacing the identity.
+        let Ok(mut state) = self.mobile_registration.try_lock() else {
+            return;
+        };
+        // Configured identities are not kept in the state, and a parallel
+        // request may have replaced this one already.
+        if state
+            .identity
+            .as_ref()
+            .is_none_or(|current| current.device_id != identity.device_id)
+        {
+            return;
+        }
+        state.refusals += 1;
+        if state.refusals >= MAX_REFUSALS {
+            tracing::warn!("Douyin keeps refusing the registered device, registering a new one");
+            state.identity = None;
+        }
     }
 
     async fn register_mobile(&self, profile: &DouyinMobileConfig) -> Result<DouyinMobileConfig> {
@@ -194,8 +230,7 @@ impl DouyinParser {
                     .timeout(Duration::from_secs(5))
                     .send()
                     .await?;
-                http::check_status(&response)?;
-                let data: serde_json::Value = response.json().await?;
+                let data: serde_json::Value = http::checked_json(response).await?;
                 let id = |name: &str| -> Option<String> {
                     [format!("{name}_str"), name.to_owned()]
                         .iter()
@@ -237,26 +272,10 @@ impl DouyinParser {
     }
 }
 
-async fn persist(path: &Path, identity: &DouyinMobileConfig) -> Result<()> {
+fn persist(path: &Path, identity: &DouyinMobileConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let result = async {
-        let mut file = options.open(&temp).await?;
-        file.write_all(&serde_json::to_vec(identity)?).await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&temp, path).await?;
-        Ok(())
-    }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temp).await;
-    }
-    result
+    atomic_write_private(path, &serde_json::to_vec(identity)?)?;
+    Ok(())
 }

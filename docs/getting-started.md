@@ -97,7 +97,7 @@ On first start, Karta generates `data/karta/config.json` with working defaults (
 ```
 
 ::: warning Strict JSON
-`data/karta/config.json` does not allow comments or trailing commas. If a syntax error occurs, Karta saves a copy to `config.json.bad`, leaves your file untouched, and boots with defaults so configured cookies are never lost.
+`data/karta/config.json` does not allow comments or trailing commas. If the file is invalid, Karta logs the line that is wrong and does not start until you fix it.
 :::
 
 ## Next steps

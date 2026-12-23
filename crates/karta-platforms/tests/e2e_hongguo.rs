@@ -54,6 +54,7 @@ impl Hongguo {
     async fn authorized() -> Self {
         Self::start(json!({
             "download_media": false,
+            "parse_timeout": 4,
             "hongguo_api_auth": {
                 "url": format!("https://{API_HOST}{API_PATH}"),
                 "params": { "device_id": "1234567890" },
@@ -123,8 +124,11 @@ async fn player_page_builds_the_episode_video() {
         panic!("expected one video: {:?}", result.contents);
     };
     assert_eq!(
-        video.url.as_deref(),
-        Some("https://cdn.example.com/v.mp4?dy_q=1700000000")
+        video.url_candidates(),
+        [
+            "https://cdn.example.com/v.mp4?dy_q=1700000000",
+            "https://cdn2.example.com/v.mp4"
+        ]
     );
     // The episode poster wins over the series cover.
     assert_eq!(
@@ -233,6 +237,7 @@ async fn authorized_comic_resolves_the_encrypted_motion_comic_video() {
             },
             {
                 "main_url": "https://v3-novel.example.com/high.mp4",
+                "backup_url": "https://v6-novel.example.com/high.mp4",
                 "video_meta": { "vwidth": 1080, "vheight": 1920, "definition": "1080p", "size": 2000 },
                 "encrypt_info": {
                     "encrypt": true,
@@ -258,8 +263,11 @@ async fn authorized_comic_resolves_the_encrypted_motion_comic_video() {
         panic!("expected one video: {:?}", result.contents);
     };
     assert_eq!(
-        video.url.as_deref(),
-        Some("https://v3-novel.example.com/high.mp4")
+        video.url_candidates(),
+        [
+            "https://v3-novel.example.com/high.mp4",
+            "https://v6-novel.example.com/high.mp4"
+        ]
     );
     assert_eq!(video.decryption_key.as_deref(), Some(CENC_KEY));
     assert_eq!(video.duration, Some(93));
@@ -288,18 +296,40 @@ async fn authorized_comic_resolves_the_encrypted_motion_comic_video() {
 }
 
 #[tokio::test]
-async fn rejected_motion_comic_api_falls_back_to_the_page_gallery() {
-    let hongguo = Hongguo::authorized().await;
-    hongguo.comic_page();
-    let api = hongguo.motion_comic_api(
+async fn failing_motion_comic_api_falls_back_to_the_page_gallery() {
+    for reply in [
         Reply::ok().json(&json!({ "code": 101000, "message": "服务异常", "data": {} })),
-    );
+        Reply::hang(),
+    ] {
+        let hongguo = Hongguo::authorized().await;
+        hongguo.comic_page();
+        let api = hongguo.motion_comic_api(reply);
 
-    let result = hongguo
-        .parse(&format!("https://hongguoduanju.com/comic/{BOOK_ID}"))
-        .await;
+        let result = hongguo
+            .parse(&format!("https://hongguoduanju.com/comic/{BOOK_ID}"))
+            .await;
 
-    assert_comic_gallery(&result);
-    assert_eq!(api.hits(), 1);
-    hongguo.fake.assert_no_unmatched();
+        assert_comic_gallery(&result);
+        assert_eq!(api.hits(), 1);
+        hongguo.fake.assert_no_unmatched();
+    }
+}
+
+#[tokio::test]
+async fn an_error_page_is_reported_by_its_status() {
+    let hongguo = Hongguo::start(json!({ "download_media": false })).await;
+    hongguo
+        .fake
+        .route(HOST, "GET", &format!("/detail?series_id={SERIES_ID}"))
+        .reply(Reply::status(502).body("<html>Bad Gateway</html>"));
+
+    let error = hongguo
+        .engine
+        .parse(&format!(
+            "https://hongguoduanju.com/detail?series_id={SERIES_ID}"
+        ))
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("502"), "{error}");
 }

@@ -3,7 +3,7 @@ use karta_core::data::{Author, Content, ImageContent, ParseResult, VideoContent}
 use karta_core::error::{ParserError, Result};
 use karta_core::extract;
 
-use super::api::PhotoInfo;
+use super::api::{Atlas, PhotoInfo, UrlInfo};
 
 /// Marker preceding the embedded JSON state on Kuaishou share pages.
 const INIT_STATE_MARKER: &str = "window.INIT_STATE";
@@ -41,43 +41,32 @@ fn build_photo_result(photo: &PhotoInfo) -> ParseResult {
         author = author.with_avatar(avatar);
     }
 
-    let mut contents = Vec::new();
+    let video_urls = unique_urls(photo.main_mv_urls.as_deref());
+    let cover_urls = unique_urls(photo.cover_urls.as_deref());
+    let atlas = photo
+        .ext_params
+        .as_ref()
+        .and_then(|ext| ext.atlas.as_ref())
+        .map(atlas_images)
+        .unwrap_or_default();
 
-    // Check for video
-    let mut video_urls = Vec::new();
-    for url in photo
-        .main_mv_urls
-        .iter()
-        .flatten()
-        .filter_map(|info| info.url.as_deref())
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-    {
-        if !video_urls.iter().any(|existing| existing == url) {
-            video_urls.push(url.to_owned());
-        }
-    }
-    if !video_urls.is_empty() {
-        let mut video = VideoContent::new().with_url_candidates(video_urls);
-        if let Some(cover) = &photo.cover_url {
-            video = video.with_cover(cover);
-        }
-        if let Some(duration) = photo.duration.map(|d| d as u64) {
+    let contents = if !video_urls.is_empty() {
+        let mut video = VideoContent::new()
+            .with_url_candidates(video_urls)
+            .with_cover_candidates(cover_urls);
+        if let Some(duration) = photo.duration.and_then(|millis| u64::try_from(millis).ok()) {
             video = video.with_duration(duration / 1000);
         }
-        contents.push(Content::Video(video));
-    }
-
-    // Check for images (slides)
-    if contents.is_empty()
-        && let Some(images) = photo.ext_params.as_ref().and_then(|ext| ext.photo.as_ref())
-    {
-        for image in images {
-            if let Some(url) = &image.url {
-                contents.push(Content::Image(ImageContent::new().with_url(url)));
-            }
-        }
-    }
+        vec![Content::Video(video)]
+    } else if !atlas.is_empty() {
+        atlas
+    } else if !cover_urls.is_empty() {
+        vec![Content::Image(
+            ImageContent::new().with_url_candidates(cover_urls),
+        )]
+    } else {
+        Vec::new()
+    };
 
     let mut result = ParseResult::new(Platform::Kuaishou)
         .with_title(photo.caption.as_deref().unwrap_or(""))
@@ -87,4 +76,33 @@ fn build_photo_result(photo: &PhotoInfo) -> ParseResult {
         result = result.with_timestamp(timestamp / 1000);
     }
     result
+}
+
+fn unique_urls(infos: Option<&[UrlInfo]>) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let infos = infos.unwrap_or_default().iter();
+    for url in infos.filter_map(|info| info.url.as_deref()) {
+        let url = url.trim();
+        if !url.is_empty() && !urls.iter().any(|known| known == url) {
+            urls.push(url.to_string());
+        }
+    }
+    urls
+}
+
+fn atlas_images(atlas: &Atlas) -> Vec<Content> {
+    atlas
+        .list
+        .iter()
+        .map(|path| {
+            let path = path.trim_start_matches('/');
+            atlas
+                .cdn_list
+                .iter()
+                .map(|host| format!("https://{}/{path}", host.cdn))
+                .collect::<Vec<_>>()
+        })
+        .filter(|urls| !urls.is_empty())
+        .map(|urls| Content::Image(ImageContent::new().with_url_candidates(urls)))
+        .collect()
 }

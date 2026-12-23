@@ -2,10 +2,11 @@ mod registration;
 mod signing;
 pub(super) use registration::RegistrationState;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use karta_core::config::DouyinMobileConfig;
 use karta_core::data::ParseResult;
+use karta_core::deadline;
 use karta_core::error::{ParserError, Result};
 use karta_core::http;
 use wreq::header::{HeaderMap, HeaderValue};
@@ -20,6 +21,9 @@ const HOSTS: [&str; 2] = [
     "https://api3-normal-c-hl.amemv.com",
 ];
 const DETAIL_PATH: &str = "/aweme/v1/aweme/detail/";
+
+/// Stages of [`DouyinParser::parse_mobile_detail`]: one attempt per host.
+pub(super) const STAGES: u32 = HOSTS.len() as u32;
 
 /// Serialize once, then sign those exact bytes. No web cookie is forwarded.
 fn request(config: &DouyinMobileConfig, item_id: &str, time: u32) -> Result<(String, HeaderMap)> {
@@ -114,6 +118,7 @@ fn request(config: &DouyinMobileConfig, item_id: &str, time: u32) -> Result<(Str
 }
 
 impl DouyinParser {
+    /// The last source to try, so its stages may use up the deadline.
     pub(super) async fn parse_mobile_detail(
         &self,
         item_id: &str,
@@ -127,37 +132,44 @@ impl DouyinParser {
         let time = u32::try_from(time).map_err(|e| ParserError::Parse(e.to_string()))?;
         let (query, headers) = request(&config, item_id, time)?;
         let mut last = None;
-        for host in HOSTS {
-            // Two hosts, one attempt each. The outer ParserEngine deadline still applies.
+        let mut refused = false;
+        for (host, stages_left) in HOSTS.iter().zip((1..=STAGES).rev()) {
             let attempt = async {
                 let response = self
                     .downloader
                     .client()
                     .get(format!("{host}{DETAIL_PATH}?{query}"))
                     .headers(headers.clone())
-                    .timeout(Duration::from_secs(8))
                     .send()
                     .await?;
-                http::check_status(&response)?;
-                let data: ApiResponse = response.json().await?;
+                let data: ApiResponse = http::checked_json(response).await?;
                 let item = super::detail_item(data, item_id, errors)?;
-                let mut result = build_aweme_result(&item);
-                self.probe_cdn_ratios(&mut result).await;
-                Ok(result)
-            }
-            .await;
-            match attempt {
+                Ok(build_aweme_result(&item))
+            };
+            match deadline::stage(stages_left, attempt).await {
                 Ok(result) => {
                     tracing::debug!(item_id, host, "Douyin: mobile detail succeeded");
+                    self.mobile_identity_accepted();
                     return Ok(result);
                 }
-                Err(e) => {
-                    last = Some(e);
+                Err(error) => {
+                    tracing::debug!(item_id, host, %error, "Douyin: mobile detail failed");
+                    refused |= refuses_device(&error);
+                    last = Some(error);
                 }
             }
+        }
+        if refused {
+            self.mobile_identity_refused(&config);
         }
         Err(last.unwrap_or_else(|| {
             ParserError::ContentNotFound("Mobile detail returned no item".into())
         }))
     }
+}
+
+/// Whether the server turned the request down rather than answering about the
+/// item. Its usual refusal is an empty `200`, which is not valid JSON.
+fn refuses_device(error: &ParserError) -> bool {
+    matches!(error, ParserError::Api { .. } | ParserError::Json(_))
 }

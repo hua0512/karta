@@ -7,6 +7,7 @@ use image::{Pixel, Rgba, RgbaImage};
 use imageproc::rect::Rect;
 use swash::zeno::{Cap, Join, Mask, Stroke, Transform};
 
+use super::constants::MAX_DETAIL_LINES;
 use super::corners;
 use super::palette::mix;
 use super::text::{EmojiImageMap, draw_single_line, draw_text_lines, wrap_text};
@@ -315,13 +316,13 @@ pub(super) fn layout(
             continue;
         }
         if let Some(detail) = crate::render::extra::format_extra_entry(key, value, " ") {
-            lines.extend(wrap_text(&detail, content_width, font));
+            lines.extend(wrap_text(&detail, content_width, font, MAX_DETAIL_LINES));
         }
     }
 
     let (tag_rows, wide_tags) = layout_tags(&raw_tags, content_width, tag_font);
     for tag in wide_tags {
-        lines.extend(wrap_text(&tag, content_width, font));
+        lines.extend(wrap_text(&tag, content_width, font, MAX_DETAIL_LINES));
     }
 
     metrics.sort_by_key(|metric| metric.icon);
@@ -425,7 +426,6 @@ pub(super) fn draw(
                     image,
                     Rect::at(item_x as i32, row_y as i32).of_size(tag.width, TAG_HEIGHT),
                     TAG_RADIUS,
-                    false,
                     |_| pill_bg,
                 );
                 draw_single_line(

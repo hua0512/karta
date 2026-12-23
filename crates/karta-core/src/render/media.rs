@@ -1,716 +1,441 @@
+//! Turns the contents of a hydrated [`ParseResult`] into messages. Every
+//! renderer uses the same steps, so none of them can lose content the others
+//! keep.
+
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
-use futures::{StreamExt, stream};
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, StreamExt, stream};
 
-use crate::data::{Content, ImageContent, ParseResult, VideoContent};
+use crate::constants::Platform;
+use crate::data::{AudioContent, Content, ImageContent, ParseResult, VideoContent};
 use crate::download::SharedDownloader;
-use crate::error::RenderResult;
+use crate::error::DownloadError;
 use crate::http;
-use crate::message::{MessageOutput, MessageSegment, RenderOutput, SegmentType};
+use crate::message::{MessageOutput, MessageSegment, RenderOutput};
 
-use super::video::{CoverFallback, VideoAction, plan_video_action, resolve_video_segment};
+use super::video::{CoverFallback, has_stream, resolve_video};
 use super::{MAX_TEXT_SEGMENT_CHARS, RenderOptions, split_text_segments};
 
-pub(crate) struct HydratedMedia {
-    pub result: ParseResult,
-    /// Videos already resolved during hydration (e.g. to extract a fallback
-    /// cover frame), keyed by content index so `append_media_messages` never
-    /// downloads or rejects them a second time.
-    pub resolved_videos: HashMap<usize, Option<MessageSegment>>,
+const AUDIO_FAILED: &str = "音频下载失败，已跳过发送。";
+
+/// One download whose outcome several messages can wait for.
+pub(crate) type SharedSegments = Shared<BoxFuture<'static, Vec<MessageSegment>>>;
+
+/// Audio and video that is still to be fetched.
+///
+/// Nothing downloads until [`Self::resolve`] is awaited. Clones share the same
+/// downloads, so replying to several identical messages fetches a file once.
+#[derive(Clone, Default)]
+pub struct PendingMedia {
+    items: Vec<SharedSegments>,
+    concurrency: usize,
 }
 
-enum Patch {
-    AuthorAvatar(String),
-    VideoCover {
-        idx: usize,
-        path: String,
-    },
-    VideoResolved {
-        idx: usize,
-        segment: Option<MessageSegment>,
-        cover: Option<String>,
-    },
-    ImagePath {
-        idx: usize,
-        path: std::path::PathBuf,
-    },
-    GraphicsImagePath {
-        idx: usize,
-        img_idx: usize,
-        path: std::path::PathBuf,
-    },
-    DynamicGif {
-        idx: usize,
-        path: std::path::PathBuf,
-    },
-    DynamicCover {
-        idx: usize,
-        path: String,
-    },
+impl PendingMedia {
+    pub(crate) fn new(items: Vec<SharedSegments>, options: &RenderOptions) -> Self {
+        Self {
+            items,
+            concurrency: options.download_concurrency.max(1),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Fetch everything and return one message per file, in content order. A
+    /// file that failed or ran out of time is replaced by a failure notice.
+    pub async fn resolve(&self) -> Vec<RenderOutput> {
+        stream::iter(self.items.clone())
+            .buffered(self.concurrency.max(1))
+            .flat_map(stream::iter)
+            .map(|segment| RenderOutput::Message(MessageOutput::from_segment(segment)))
+            .collect()
+            .await
+    }
 }
 
-fn is_remote_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+impl std::fmt::Debug for PendingMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingMedia")
+            .field("items", &self.items.len())
+            .finish()
+    }
 }
 
-fn remote_url_candidates(urls: Vec<String>) -> Vec<String> {
-    urls.into_iter().filter(|url| is_remote_url(url)).collect()
-}
-
-async fn download_candidate_image(
-    downloader: &SharedDownloader,
-    platform: crate::constants::Platform,
-    urls: &[String],
+/// Bound `work` by the media time limit and apply `use_base64` to its output.
+fn pending(
     label: &'static str,
-) -> Option<std::path::PathBuf> {
-    let primary_url = urls.first()?;
-    let headers = http::download_headers_for_platform(platform);
-    match downloader
-        .download_image_candidates(urls, Some(headers))
-        .await
-    {
-        Ok(path) => Some(path),
-        Err(err) => {
-            tracing::warn!(url = %primary_url, "Failed to download {label}: {err}");
-            None
+    options: &RenderOptions,
+    work: impl Future<Output = Vec<MessageSegment>> + Send + 'static,
+) -> SharedSegments {
+    let limit = options.media_deadline;
+    let use_base64 = options.use_base64;
+    async move {
+        let mut segments = match limit {
+            None => work.await,
+            Some(limit) => tokio::time::timeout(limit, work)
+                .await
+                .unwrap_or_else(|_| vec![timeout_notice(label, limit)]),
+        };
+        if use_base64 {
+            for segment in &mut segments {
+                // Best effort: the file path still works for local clients.
+                let _ = segment.to_base64().await;
+            }
         }
+        segments
     }
+    .boxed()
+    .shared()
 }
 
-async fn download_dynamic_cover(
+fn timeout_notice(label: &str, limit: Duration) -> MessageSegment {
+    tracing::warn!(limit = limit.as_secs(), "Media download timed out");
+    MessageSegment::failure_notice(format!(
+        "{label}下载超时（上限 {} 秒），已跳过发送。",
+        limit.as_secs()
+    ))
+}
+
+pub(crate) fn pending_video(
+    video: VideoContent,
     downloader: &SharedDownloader,
-    platform: crate::constants::Platform,
-    idx: usize,
-    cover_url: String,
-) -> Option<Patch> {
-    let path =
-        download_candidate_image(downloader, platform, &[cover_url], "dynamic cover").await?;
-    Some(Patch::DynamicCover {
-        idx,
-        path: path.to_string_lossy().to_string(),
-    })
-}
-
-/// Apply option-driven mutations that hold for every render, whether or not
-/// media downloads run. Currently: hide the URL section when `append_url` is
-/// off (card renderers show the URL only when `result.url` is set).
-fn apply_url_visibility(result: &mut ParseResult, options: &RenderOptions) {
-    if !options.append_url {
-        result.url = None;
-    }
-}
-
-/// Download avatars, covers, and images into local paths.
-///
-/// Also applies [`apply_url_visibility`] so the produced result is ready for
-/// card rendering. Takes `ParseResult` **by value** so callers that already
-/// own it avoid an extra clone. Returns the mutated result with local paths
-/// filled in.
-pub(crate) async fn hydrate_media(
-    result: ParseResult,
-    downloader: &SharedDownloader,
+    platform: Platform,
+    fallback: CoverFallback,
     options: &RenderOptions,
-) -> RenderResult<ParseResult> {
-    Ok(hydrate_media_inner(result, downloader, options, false)
-        .await?
-        .result)
+) -> SharedSegments {
+    let work = resolve_video(video, downloader.clone(), platform, fallback);
+    pending("视频", options, work)
 }
 
-/// Same as [`hydrate_media`], while also preserving any cover-less videos that
-/// were resolved during hydration so [`append_media_messages`] can reuse them.
-pub(crate) async fn hydrate_media_for_render(
-    result: ParseResult,
+fn pending_audio(
+    audio: &AudioContent,
     downloader: &SharedDownloader,
+    platform: Platform,
     options: &RenderOptions,
-) -> RenderResult<HydratedMedia> {
-    hydrate_media_inner(result, downloader, options, true).await
-}
-
-async fn hydrate_media_inner(
-    mut result: ParseResult,
-    downloader: &SharedDownloader,
-    options: &RenderOptions,
-    resolve_coverless_remote_videos: bool,
-) -> RenderResult<HydratedMedia> {
-    apply_url_visibility(&mut result, options);
-
-    if !options.download_media {
-        return Ok(HydratedMedia {
-            result,
-            resolved_videos: HashMap::new(),
-        });
-    }
-
-    let concurrency = options.download_concurrency.max(1);
+) -> SharedSegments {
+    let audio = audio.clone();
     let downloader = downloader.clone();
-    let platform = result.platform;
-
-    let mut futures: Vec<
-        std::pin::Pin<Box<dyn std::future::Future<Output = Option<Patch>> + Send>>,
-    > = Vec::new();
-
-    if let Some(author) = &result.author
-        && author.avatar.as_deref().is_some_and(is_remote_url)
-    {
-        let avatar_urls = remote_url_candidates(author.avatar_url_candidates());
-        let downloader = downloader.clone();
-        futures.push(Box::pin(async move {
-            let path =
-                download_candidate_image(&downloader, platform, &avatar_urls, "avatar").await?;
-            Some(Patch::AuthorAvatar(path.to_string_lossy().to_string()))
-        }));
-    }
-
-    for (idx, content) in result.contents.iter().enumerate() {
-        match content {
-            Content::Video(video) => {
-                let remote_cover = video
-                    .cover
-                    .as_ref()
-                    .map(|url| url.trim())
-                    .filter(|url| !url.is_empty());
-                if let Some(cover_url) = remote_cover {
-                    if is_remote_url(cover_url) {
-                        let cover_urls = remote_url_candidates(video.cover_url_candidates());
-                        let local_video = video.path.clone();
-                        let downloader = downloader.clone();
-                        futures.push(Box::pin(async move {
-                            if let Some(path) = download_candidate_image(
-                                &downloader,
-                                platform,
-                                &cover_urls,
-                                "video cover",
-                            )
-                            .await
-                            {
-                                return Some(Patch::VideoCover {
-                                    idx,
-                                    path: path.to_string_lossy().to_string(),
-                                });
-                            }
-                            let video_path = local_video?;
-                            match downloader.extract_video_cover(&video_path).await {
-                                Ok(path) => Some(Patch::VideoCover {
-                                    idx,
-                                    path: path.to_string_lossy().to_string(),
-                                }),
-                                Err(extract_err) => {
-                                    tracing::warn!(
-                                        path = ?video_path,
-                                        "Failed to extract fallback video cover: {extract_err}"
-                                    );
-                                    None
-                                }
-                            }
-                        }));
-                    }
-                } else if let Some(local_video) = video.path.clone() {
-                    let downloader = downloader.clone();
-                    futures.push(Box::pin(async move {
-                        match downloader.extract_video_cover(&local_video).await {
-                            Ok(path) => Some(Patch::VideoCover {
-                                idx,
-                                path: path.to_string_lossy().to_string(),
-                            }),
-                            Err(e) => {
-                                tracing::warn!(
-                                    path = ?local_video,
-                                    "Failed to extract video cover: {e}"
-                                );
-                                None
-                            }
-                        }
-                    }));
-                } else if resolve_coverless_remote_videos
-                    && !matches!(plan_video_action(video), VideoAction::CoverOnly)
-                {
-                    let video = video.clone();
-                    let downloader = downloader.clone();
-                    futures.push(Box::pin(async move {
-                        let segment = resolve_video_segment(
-                            video,
-                            downloader.clone(),
-                            platform,
-                            CoverFallback::Skip,
-                        )
-                        .await;
-                        let cover = if let Some(video_path) = segment
-                            .as_ref()
-                            .filter(|seg| seg.segment_type == SegmentType::Video)
-                            .and_then(|seg| seg.file_path.as_deref())
-                        {
-                            match downloader.extract_video_cover(video_path).await {
-                                Ok(path) => Some(path.to_string_lossy().to_string()),
-                                Err(e) => {
-                                    tracing::warn!(
-                                        path = ?video_path,
-                                        "Failed to extract cover from downloaded video: {e}"
-                                    );
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        Some(Patch::VideoResolved {
-                            idx,
-                            segment,
-                            cover,
-                        })
-                    }));
-                }
+    pending("音频", options, async move {
+        let segment = match fetch_audio(&audio, &downloader, platform).await {
+            Ok(path) => MessageSegment::audio_file(path),
+            Err(e) => {
+                tracing::warn!(platform = platform.slug(), "Failed to fetch audio: {e}");
+                MessageSegment::failure_notice(
+                    e.limit_notice().unwrap_or_else(|| AUDIO_FAILED.to_string()),
+                )
             }
-            Content::Image(image) => {
-                let urls = image.url_candidates();
-                if image.path.is_none() && !urls.is_empty() {
-                    let downloader = downloader.clone();
-                    futures.push(Box::pin(async move {
-                        let path =
-                            download_candidate_image(&downloader, platform, &urls, "image").await?;
-                        Some(Patch::ImagePath { idx, path })
-                    }));
-                }
-            }
-            Content::Graphics(graphics) => {
-                for (img_idx, image) in graphics.images.iter().enumerate() {
-                    let urls = image.url_candidates();
-                    if image.path.is_none() && !urls.is_empty() {
-                        let downloader = downloader.clone();
-                        futures.push(Box::pin(async move {
-                            let path = download_candidate_image(
-                                &downloader,
-                                platform,
-                                &urls,
-                                "graphics image",
-                            )
-                            .await?;
-                            Some(Patch::GraphicsImagePath { idx, img_idx, path })
-                        }));
-                    }
-                }
-            }
-            Content::Dynamic(dynamic) => {
-                let fallback_cover = dynamic
-                    .cover_url
-                    .as_ref()
-                    .filter(|url| is_remote_url(url))
-                    .cloned();
-
-                if dynamic.should_convert_to_gif()
-                    && dynamic.gif_path.is_none()
-                    && let Some(video_url) = dynamic.video_url.clone()
-                {
-                    let max_duration = dynamic.gif_max_duration;
-                    let downloader = downloader.clone();
-                    futures.push(Box::pin(async move {
-                        let headers = http::download_headers_for_platform(platform);
-                        match downloader
-                            .download_as_gif(&video_url, Some(headers), max_duration, None, None)
-                            .await
-                        {
-                            Ok(path) => Some(Patch::DynamicGif { idx, path }),
-                            Err(e) => {
-                                tracing::warn!(
-                                    url = %video_url,
-                                    "Failed to convert dynamic cover to GIF: {e}"
-                                );
-                                download_dynamic_cover(&downloader, platform, idx, fallback_cover?)
-                                    .await
-                            }
-                        }
-                    }));
-                } else if let Some(cover_url) = fallback_cover {
-                    let downloader = downloader.clone();
-                    futures.push(Box::pin(async move {
-                        download_dynamic_cover(&downloader, platform, idx, cover_url).await
-                    }));
-                }
-            }
-            Content::Text(_) | Content::Audio(_) => {}
-        }
-    }
-
-    let patches: Vec<Patch> = stream::iter(futures)
-        .buffer_unordered(concurrency)
-        .filter_map(|patch| async move { patch })
-        .collect()
-        .await;
-
-    let mut resolved_videos = HashMap::new();
-    for patch in patches {
-        match patch {
-            Patch::AuthorAvatar(path) => {
-                if let Some(author) = &mut result.author {
-                    author.avatar = Some(path);
-                    author.avatar_backup_urls.clear();
-                }
-            }
-            Patch::VideoCover { idx, path } => {
-                if let Some(Content::Video(video)) = result.contents.get_mut(idx) {
-                    video.cover = Some(path);
-                    video.cover_backup_urls.clear();
-                }
-            }
-            Patch::VideoResolved {
-                idx,
-                segment,
-                cover,
-            } => {
-                if let Some(Content::Video(video)) = result.contents.get_mut(idx) {
-                    if let Some(path) = cover {
-                        video.cover = Some(path);
-                    }
-                    if let Some(video_path) = segment
-                        .as_ref()
-                        .filter(|seg| seg.segment_type == SegmentType::Video)
-                        .and_then(|seg| seg.file_path.as_ref())
-                    {
-                        video.path = Some(video_path.clone());
-                    }
-                }
-                resolved_videos.insert(idx, segment);
-            }
-            Patch::ImagePath { idx, path } => {
-                if let Some(Content::Image(image)) = result.contents.get_mut(idx) {
-                    image.path = Some(path);
-                    image.url = None;
-                    image.backup_urls.clear();
-                }
-            }
-            Patch::GraphicsImagePath { idx, img_idx, path } => {
-                if let Some(Content::Graphics(graphics)) = result.contents.get_mut(idx)
-                    && let Some(image) = graphics.images.get_mut(img_idx)
-                {
-                    image.path = Some(path);
-                    image.url = None;
-                    image.backup_urls.clear();
-                }
-            }
-            Patch::DynamicGif { idx, path } => {
-                if let Some(Content::Dynamic(dynamic)) = result.contents.get_mut(idx) {
-                    dynamic.cover_url = Some(path.to_string_lossy().to_string());
-                    dynamic.gif_path = Some(path);
-                }
-            }
-            Patch::DynamicCover { idx, path } => {
-                if let Some(Content::Dynamic(dynamic)) = result.contents.get_mut(idx) {
-                    dynamic.cover_url = Some(path);
-                }
-            }
-        }
-    }
-
-    if let Some(repost) = result.repost.take() {
-        let hydrated_repost = Box::pin(hydrate_media(*repost, &downloader, options)).await?;
-        result.repost = Some(Box::new(hydrated_repost));
-    }
-
-    Ok(HydratedMedia {
-        result,
-        resolved_videos,
+        };
+        vec![segment]
     })
 }
 
-type OrderKey = (usize, usize);
-type MediaDownloadFuture = futures::future::BoxFuture<'static, (OrderKey, Option<OrderedItem>)>;
-
-enum OrderedItem {
-    /// Text chunks that stay interleaved inside a merged bundle.
-    BundleText(String),
-    /// Image or captioned-image message (mergeable into a bundle).
-    MergeableMedia(MessageOutput),
-    /// Standalone audio, video, or limit failure notice.
-    Deferred(MessageSegment),
-}
-
-fn image_message_output(
-    image: &ImageContent,
-    fallback_alt: Option<&str>,
-    allow_remote_url: bool,
-) -> Option<MessageOutput> {
-    let img_seg = if let Some(path) = &image.path {
-        MessageSegment::image_file(path.clone())
-    } else if allow_remote_url && let Some(url) = &image.url {
-        MessageSegment::image_url(url)
-    } else {
-        return None;
-    };
-
-    let alt = image
-        .alt
-        .as_deref()
-        .or(fallback_alt)
-        .map(str::trim)
-        .filter(|alt| !alt.is_empty());
-
-    let mut segments = vec![img_seg];
-    if let Some(alt) = alt {
-        segments.push(MessageSegment::text(alt));
+async fn fetch_audio(
+    audio: &AudioContent,
+    downloader: &SharedDownloader,
+    platform: Platform,
+) -> Result<PathBuf, DownloadError> {
+    if let Some(duration) = audio.duration {
+        downloader.check_duration(duration)?;
     }
-    Some(MessageOutput::with_segments(segments))
+    if let Some(deferred) = &audio.deferred {
+        return deferred.run().await;
+    }
+    let headers = http::download_headers_for_platform(platform);
+    downloader
+        .download_audio_candidates(&audio.url_candidates(), Some(headers))
+        .await
 }
 
-/// Append downloaded media (video, image, audio) as separate outputs.
+/// Contents of a post, ready to be laid out by a renderer.
+#[derive(Default)]
+pub(crate) struct Collected {
+    /// Text and images in document order.
+    pub items: Vec<Item>,
+    /// Audio and video in document order.
+    pub pending: Vec<SharedSegments>,
+    /// Images that could not be downloaded.
+    pub failed_images: usize,
+}
+
+pub(crate) enum Item {
+    Text(String),
+    /// An image, with its caption in the same message.
+    Image(MessageOutput),
+}
+
+impl Collected {
+    pub fn push_text(&mut self, text: &str) {
+        self.items.extend(
+            split_text_segments(text, MAX_TEXT_SEGMENT_CHARS)
+                .into_iter()
+                .map(Item::Text),
+        );
+    }
+
+    fn push_image(&mut self, image: &ImageContent, alt: Option<&str>, options: &RenderOptions) {
+        let segment = match (&image.path, image.url_candidates().first()) {
+            (Some(path), _) => MessageSegment::image_file(path.clone()),
+            (None, Some(url)) if !options.download_media => MessageSegment::image_url(url),
+            // Never hand a URL that failed here to the chat client: it would
+            // time out on the same host and take the whole message with it.
+            (None, Some(_)) => {
+                self.failed_images += 1;
+                return;
+            }
+            (None, None) => return,
+        };
+        let caption = image
+            .alt
+            .as_deref()
+            .or(alt)
+            .map(str::trim)
+            .filter(|caption| !caption.is_empty())
+            .map(MessageSegment::text);
+        self.items.push(Item::Image(
+            std::iter::once(segment).chain(caption).collect(),
+        ));
+    }
+
+    /// Notice for images that are missing from the reply.
+    pub fn failure_notice(&self) -> Option<RenderOutput> {
+        (self.failed_images > 0).then(|| {
+            RenderOutput::Message(MessageOutput::from_segment(MessageSegment::failure_notice(
+                format!("{} 张图片下载失败。", self.failed_images),
+            )))
+        })
+    }
+}
+
+/// The body of a post whose contents don't already include it as text.
+pub(crate) fn body_text(result: &ParseResult) -> Option<&str> {
+    let has_inline_text = result
+        .contents
+        .iter()
+        .any(|content| matches!(content, Content::Text(text) if !text.trim().is_empty()));
+    result
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !has_inline_text && !text.is_empty())
+}
+
+/// Append the contents of `result` (not its repost) to `collected`.
 ///
-/// Used by [`super::image::ImageRenderer`]. Downloads run with bounded concurrency
-/// (`download_concurrency`) while output order follows content order.
-/// Mergeable segments (images and graphics) become one [`RenderOutput::Bundle`]
-/// when `forward_contents` is enabled or the total media count exceeds
-/// `forward_media_threshold`. Text content joins the bundle in document order so
-/// captions stay with their photos; how a bundle is presented (QQ merged-forward,
-/// Telegram media group, ...) is the adapter's call.
-pub(crate) async fn append_media_messages(
-    messages: &mut Vec<RenderOutput>,
+/// `started_videos` are downloads hydration already began, by content index.
+pub(crate) fn collect_contents(
+    collected: &mut Collected,
     result: &ParseResult,
     downloader: &SharedDownloader,
     options: &RenderOptions,
-    mut resolved_videos: HashMap<usize, Option<MessageSegment>>,
+    fallback: CoverFallback,
+    mut started_videos: HashMap<usize, SharedSegments>,
 ) {
     let platform = result.platform;
-    // When `download_media` is on, hydration already attempted every image
-    // candidate; forwarding a failed remote URL causes OneBot/NapCat to time
-    // out on the same host and fail the whole forward chunk.
-    let allow_remote_image_url = !options.download_media;
-
-    let mut has_inline_text = false;
-    let mut immediate: Vec<(OrderKey, OrderedItem)> = Vec::new();
-    let mut downloads: Vec<MediaDownloadFuture> = Vec::new();
-
-    for (order, content) in result.contents.iter().enumerate() {
+    for (idx, content) in result.contents.iter().enumerate() {
         match content {
+            Content::Text(text) => collected.push_text(text),
+            Content::Image(image) => collected.push_image(image, None, options),
+            Content::Graphics(graphics) => {
+                collected.push_text(graphics.description.as_deref().unwrap_or_default());
+                for (img_idx, image) in graphics.images.iter().enumerate() {
+                    let alt = graphics.alt_text.as_deref().filter(|_| img_idx == 0);
+                    collected.push_image(image, alt, options);
+                }
+            }
             Content::Video(video) => {
-                if let Some(pre_resolved) = resolved_videos.remove(&order) {
-                    if let Some(segment) = pre_resolved {
-                        immediate.push(((order, 0), OrderedItem::Deferred(segment)));
+                if let Some(started) = started_videos.remove(&idx) {
+                    collected.pending.push(started);
+                } else if options.download_media || video.path.is_some() {
+                    if has_stream(video) || fallback == CoverFallback::Send {
+                        collected.pending.push(pending_video(
+                            video.clone(),
+                            downloader,
+                            platform,
+                            fallback,
+                            options,
+                        ));
                     }
-                    continue;
-                }
-                let video = video.clone();
-                let downloader = downloader.clone();
-                downloads.push(Box::pin(async move {
-                    // Skip the cover fallback: this runs after a card that
-                    // already displays the cover, so emitting it again
-                    // would duplicate the image.
-                    let item =
-                        resolve_video_segment(video, downloader, platform, CoverFallback::Skip)
-                            .await
-                            .map(OrderedItem::Deferred);
-                    ((order, 0), item)
-                }));
-            }
-            Content::Image(image) => {
-                if let Some(msg) = image_message_output(image, None, allow_remote_image_url) {
-                    immediate.push(((order, 0), OrderedItem::MergeableMedia(msg)));
-                }
-            }
-            Content::Text(text) => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    has_inline_text = true;
-                    immediate.push(((order, 0), OrderedItem::BundleText(trimmed.to_string())));
+                } else if let Some(url) = &video.url {
+                    push_remote(collected, MessageSegment::video_url(url));
+                } else if let Some(cover) = &video.cover {
+                    collected
+                        .items
+                        .push(Item::Image(MessageOutput::from_segment(
+                            MessageSegment::image_url(cover),
+                        )));
                 }
             }
             Content::Audio(audio) => {
                 if let Some(path) = &audio.path {
-                    immediate.push((
-                        (order, 0),
-                        OrderedItem::Deferred(MessageSegment::audio_file(path.clone())),
-                    ));
-                } else {
-                    let urls = audio.url_candidates();
-                    if let Some(primary_url) = urls.first().cloned() {
-                        let downloader = downloader.clone();
-                        downloads.push(Box::pin(async move {
-                            let headers = http::download_headers_for_platform(platform);
-                            let segment = match downloader
-                                .download_audio_candidates(&urls, Some(headers))
-                                .await
-                            {
-                                Ok(path) => MessageSegment::audio_file(path),
-                                Err(e) => {
-                                    tracing::warn!("Failed to download audio: {e}");
-                                    MessageSegment::audio_url(&primary_url)
-                                }
-                            };
-                            ((order, 0), Some(OrderedItem::Deferred(segment)))
-                        }));
+                    push_remote(collected, MessageSegment::audio_file(path.clone()));
+                } else if options.download_media {
+                    if audio.deferred.is_some() || !audio.url_candidates().is_empty() {
+                        collected
+                            .pending
+                            .push(pending_audio(audio, downloader, platform, options));
                     }
+                } else if let Some(url) = audio.url_candidates().first() {
+                    push_remote(collected, MessageSegment::audio_url(url));
                 }
             }
             Content::Dynamic(dynamic) => {
                 if let Some(path) = &dynamic.gif_path {
-                    immediate.push((
-                        (order, 0),
-                        OrderedItem::MergeableMedia(MessageOutput::from_segment(
+                    collected
+                        .items
+                        .push(Item::Image(MessageOutput::from_segment(
                             MessageSegment::image_file(path.clone()),
-                        )),
-                    ));
+                        )));
                 } else if let Some(url) = &dynamic.video_url {
-                    let video = VideoContent::new().with_url(url);
-                    let downloader = downloader.clone();
-                    downloads.push(Box::pin(async move {
-                        let item =
-                            resolve_video_segment(video, downloader, platform, CoverFallback::Skip)
-                                .await
-                                .map(OrderedItem::Deferred);
-                        ((order, 0), item)
-                    }));
-                }
-            }
-            Content::Graphics(graphics) => {
-                let mut sub = 0usize;
-                if let Some(desc) = graphics
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|d| !d.is_empty())
-                {
-                    immediate.push(((order, sub), OrderedItem::BundleText(desc.to_string())));
-                    sub += 1;
-                }
-                for (img_idx, image) in graphics.images.iter().enumerate() {
-                    let fallback_alt = (img_idx == 0)
-                        .then_some(graphics.alt_text.as_deref())
-                        .flatten();
-                    if let Some(msg) =
-                        image_message_output(image, fallback_alt, allow_remote_image_url)
-                    {
-                        immediate.push(((order, sub), OrderedItem::MergeableMedia(msg)));
-                        sub += 1;
+                    if options.download_media {
+                        collected.pending.push(pending_video(
+                            VideoContent::new().with_url(url),
+                            downloader,
+                            platform,
+                            fallback,
+                            options,
+                        ));
+                    } else {
+                        push_remote(collected, MessageSegment::video_url(url));
                     }
                 }
             }
         }
     }
+}
 
-    let concurrency = options.download_concurrency.max(1);
-    let downloaded: Vec<(OrderKey, Option<OrderedItem>)> = stream::iter(downloads)
-        .buffer_unordered(concurrency)
-        .collect()
-        .await;
+/// Queue audio or video that needs no download, keeping its place in line.
+fn push_remote(collected: &mut Collected, segment: MessageSegment) {
+    collected
+        .pending
+        .push(async move { vec![segment] }.boxed().shared());
+}
 
-    let mut ordered = immediate;
-    ordered.extend(
-        downloaded
-            .into_iter()
-            .filter_map(|(key, item)| item.map(|item| (key, item))),
+/// The messages that follow a card: images (with the text between them when
+/// they form a bundle) now, audio and video later.
+///
+/// Images become one [`RenderOutput::Bundle`] when `forward_contents` is on or
+/// there are more media than `forward_media_threshold`. How a bundle is
+/// presented (QQ merged-forward, Telegram media group, ...) is the adapter's
+/// call.
+pub(crate) fn card_media(
+    result: &ParseResult,
+    downloader: &SharedDownloader,
+    options: &RenderOptions,
+    started_videos: HashMap<usize, SharedSegments>,
+) -> (Vec<RenderOutput>, PendingMedia) {
+    let mut collected = Collected::default();
+    let card_text = body_text(result);
+    collected.push_text(card_text.unwrap_or_default());
+    collect_contents(
+        &mut collected,
+        result,
+        downloader,
+        options,
+        CoverFallback::Skip,
+        started_videos,
     );
-    ordered.sort_by_key(|(key, _)| *key);
 
-    let mut bundle_items: Vec<MessageOutput> = Vec::new();
-    let mut mergeable_media: Vec<MessageOutput> = Vec::new();
-    let mut deferred: Vec<MessageSegment> = Vec::new();
-
-    if !has_inline_text
-        && let Some(text) = result
-            .text
-            .as_ref()
-            .map(|text| text.trim())
-            .filter(|text| !text.is_empty())
-    {
-        for chunk in split_text_segments(text, MAX_TEXT_SEGMENT_CHARS) {
-            bundle_items.push(MessageOutput::from_text(chunk));
-        }
-    }
-
-    for (_, item) in ordered {
-        match item {
-            OrderedItem::BundleText(text) => {
-                for chunk in split_text_segments(&text, MAX_TEXT_SEGMENT_CHARS) {
-                    bundle_items.push(MessageOutput::from_text(chunk));
-                }
-            }
-            OrderedItem::MergeableMedia(msg) => {
-                bundle_items.push(msg.clone());
-                mergeable_media.push(msg);
-            }
-            OrderedItem::Deferred(segment) => {
-                deferred.push(segment);
-            }
-        }
-    }
-
+    let notice = collected.failure_notice();
+    let images = collected
+        .items
+        .iter()
+        .filter(|item| matches!(item, Item::Image(_)))
+        .count();
+    let has_inline_text = result
+        .contents
+        .iter()
+        .any(|content| matches!(content, Content::Text(text) if !text.trim().is_empty()));
+    // The card shows `text`; inline text without it appears nowhere else.
     let card_has_text = result
         .text
         .as_deref()
         .is_some_and(|text| !text.trim().is_empty());
-    let total = mergeable_media.len() + deferred.len();
+
+    let total = images + collected.pending.len();
     let should_bundle = options.forward_contents
         || (options.forward_media_threshold > 0 && total > options.forward_media_threshold);
 
-    if should_bundle && (!mergeable_media.is_empty() || has_inline_text) {
-        messages.push(RenderOutput::Bundle(bundle_items));
-    } else if has_inline_text && !card_has_text {
-        for msg in bundle_items {
-            messages.push(RenderOutput::Message(msg));
-        }
+    let mut outputs = Vec::new();
+    if should_bundle && (images > 0 || has_inline_text) {
+        let messages = collected.items.into_iter().map(Item::into_message);
+        outputs.push(RenderOutput::Bundle(messages.collect()));
     } else {
-        for msg in mergeable_media {
-            messages.push(RenderOutput::Message(msg));
-        }
+        let keep_text = has_inline_text && !card_has_text;
+        outputs.extend(
+            collected
+                .items
+                .into_iter()
+                .filter(|item| keep_text || matches!(item, Item::Image(_)))
+                .map(|item| RenderOutput::Message(item.into_message())),
+        );
     }
+    outputs.extend(notice);
+    (outputs, PendingMedia::new(collected.pending, options))
+}
 
-    for segment in deferred {
-        messages.push(RenderOutput::Message(MessageOutput::from_segment(segment)));
+impl Item {
+    pub fn into_message(self) -> MessageOutput {
+        match self {
+            Item::Text(text) => MessageOutput::from_text(text),
+            Item::Image(message) => message,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use crate::config::Config;
-    use crate::constants::Platform;
-    use crate::data::DynamicContent;
+    use crate::data::{DeferredDownload, DynamicContent, GraphicsContent};
     use crate::download::StreamDownloader;
+    use crate::message::SegmentType;
 
     use super::*;
 
-    #[tokio::test]
-    async fn append_media_messages_emits_hydrated_dynamic_gif() {
+    fn card_outputs(
+        result: &ParseResult,
+        options: &RenderOptions,
+    ) -> (Vec<RenderOutput>, PendingMedia) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = Config::default();
-        let downloader = Arc::new(StreamDownloader::new(&config, dir.path()).expect("downloader"));
-        let gif_path = PathBuf::from("twitter_sample.gif");
+        let downloader =
+            Arc::new(StreamDownloader::new(&Config::default(), dir.path()).expect("downloader"));
+        card_media(result, &downloader, options, HashMap::new())
+    }
 
+    fn forwarding(forward_contents: bool) -> RenderOptions {
+        RenderOptions {
+            forward_contents,
+            ..RenderOptions::default()
+        }
+    }
+
+    #[test]
+    fn converted_gif_is_sent_as_an_image() {
+        let gif_path = PathBuf::from("twitter_sample.gif");
         let mut dynamic = DynamicContent::new("twitter_gif_0", "GIF")
             .with_gif_conversion("https://example.com/a.mp4", 30);
         dynamic.gif_path = Some(gif_path.clone());
-
         let result = ParseResult::new(Platform::Twitter).with_content(Content::Dynamic(dynamic));
-        let options = RenderOptions {
-            forward_contents: false,
-            ..RenderOptions::default()
-        };
 
-        let mut messages = Vec::new();
-        append_media_messages(
-            &mut messages,
-            &result,
-            &downloader,
-            &options,
-            HashMap::new(),
-        )
-        .await;
+        let (messages, pending) = card_outputs(&result, &forwarding(false));
 
-        assert_eq!(messages.len(), 1);
-        let RenderOutput::Message(msg) = &messages[0] else {
-            panic!("expected standalone message, got {:?}", messages[0]);
+        assert!(pending.is_empty());
+        let [RenderOutput::Message(msg)] = messages.as_slice() else {
+            panic!("expected standalone message, got {messages:?}");
         };
         assert_eq!(msg.segments.len(), 1);
         assert_eq!(msg.segments[0].segment_type, SegmentType::Image);
         assert_eq!(msg.segments[0].file_path.as_ref(), Some(&gif_path));
     }
 
-    #[tokio::test]
-    async fn append_media_messages_preserves_interleaving_alt_and_graphics() {
-        use crate::data::GraphicsContent;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = Config::default();
-        let downloader = Arc::new(StreamDownloader::new(&config, dir.path()).expect("downloader"));
-
+    #[test]
+    fn bundle_keeps_document_order_captions_and_descriptions() {
         let graphics = GraphicsContent::new()
             .with_description("收藏条目说明")
             .with_alt_text("图集注脚")
@@ -729,70 +454,44 @@ mod tests {
             ))
             .with_content(Content::Text("第二段".to_string()))
             .with_content(Content::Graphics(graphics));
-        let options = RenderOptions {
-            forward_contents: true,
-            ..RenderOptions::default()
-        };
 
-        let mut messages = Vec::new();
-        append_media_messages(
-            &mut messages,
-            &result,
-            &downloader,
-            &options,
-            HashMap::new(),
-        )
-        .await;
+        let (messages, _) = card_outputs(&result, &forwarding(true));
 
-        assert_eq!(messages.len(), 1);
-        let RenderOutput::Bundle(items) = &messages[0] else {
-            panic!("expected bundle, got {:?}", messages[0]);
+        let [RenderOutput::Bundle(items)] = messages.as_slice() else {
+            panic!("expected bundle, got {messages:?}");
         };
-        assert_eq!(items.len(), 6, "{items:?}");
-        assert_eq!(items[0].plain_text(), "第一段");
-        assert_eq!(items[1].segments.len(), 2);
-        assert_eq!(items[1].segments[0].segment_type, SegmentType::Image);
-        assert_eq!(items[1].segments[1].text.as_deref(), Some("配图说明"));
-        assert_eq!(items[2].plain_text(), "第二段");
-        assert_eq!(items[3].plain_text(), "收藏条目说明");
-        assert_eq!(items[4].segments.len(), 2);
-        assert_eq!(items[4].segments[1].text.as_deref(), Some("图集注脚"));
-        assert_eq!(items[5].segments.len(), 2);
-        assert_eq!(items[5].segments[1].text.as_deref(), Some("第二张注脚"));
+        let texts: Vec<String> = items.iter().map(MessageOutput::plain_text).collect();
+        assert_eq!(
+            texts,
+            [
+                "第一段",
+                "配图说明",
+                "第二段",
+                "收藏条目说明",
+                "图集注脚",
+                "第二张注脚"
+            ]
+        );
+        let images: Vec<bool> = items
+            .iter()
+            .map(|item| item.segments[0].segment_type == SegmentType::Image)
+            .collect();
+        assert_eq!(images, [false, true, false, false, true, true]);
     }
 
-    #[tokio::test]
-    async fn append_media_messages_keeps_result_text_alongside_graphics_description() {
-        use crate::data::GraphicsContent;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = Config::default();
-        let downloader = Arc::new(StreamDownloader::new(&config, dir.path()).expect("downloader"));
-
+    #[test]
+    fn bundle_keeps_result_text_alongside_graphics_description() {
         let graphics = GraphicsContent::new()
             .with_description("条目说明")
             .with_images(vec![ImageContent::new().with_path(PathBuf::from("g1.jpg"))]);
         let result = ParseResult::new(Platform::Bilibili)
             .with_text("收藏夹简介")
             .with_content(Content::Graphics(graphics));
-        let options = RenderOptions {
-            forward_contents: true,
-            ..RenderOptions::default()
-        };
 
-        let mut messages = Vec::new();
-        append_media_messages(
-            &mut messages,
-            &result,
-            &downloader,
-            &options,
-            HashMap::new(),
-        )
-        .await;
+        let (messages, _) = card_outputs(&result, &forwarding(true));
 
-        assert_eq!(messages.len(), 1);
-        let RenderOutput::Bundle(items) = &messages[0] else {
-            panic!("expected bundle, got {:?}", messages[0]);
+        let [RenderOutput::Bundle(items)] = messages.as_slice() else {
+            panic!("expected bundle, got {messages:?}");
         };
         assert_eq!(items.len(), 3, "{items:?}");
         assert_eq!(items[0].plain_text(), "收藏夹简介");
@@ -800,51 +499,101 @@ mod tests {
         assert_eq!(items[2].segments[0].segment_type, SegmentType::Image);
     }
 
-    #[tokio::test]
-    async fn append_media_messages_preserves_inline_text_without_images() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = Config::default();
-        let downloader = Arc::new(StreamDownloader::new(&config, dir.path()).expect("downloader"));
-
+    #[test]
+    fn inline_text_is_sent_even_without_images() {
         let result = ParseResult::new(Platform::Bilibili)
             .with_content(Content::Text("第一段".to_string()))
             .with_content(Content::Text("第二段".to_string()));
 
-        // Bundled when forward_contents is enabled.
-        let mut bundled = Vec::new();
-        append_media_messages(
-            &mut bundled,
-            &result,
-            &downloader,
-            &RenderOptions {
-                forward_contents: true,
-                ..RenderOptions::default()
-            },
-            HashMap::new(),
-        )
-        .await;
-        let [RenderOutput::Bundle(items)] = bundled.as_slice() else {
-            panic!("expected text bundle, got {bundled:?}");
-        };
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].plain_text(), "第一段");
-        assert_eq!(items[1].plain_text(), "第二段");
+        for bundled in [true, false] {
+            let (messages, _) = card_outputs(&result, &forwarding(bundled));
+            assert_eq!(messages.len(), if bundled { 1 } else { 2 }, "{messages:?}");
+            let texts: Vec<String> = messages
+                .iter()
+                .flat_map(|output| output.messages())
+                .map(MessageOutput::plain_text)
+                .collect();
+            assert_eq!(texts, ["第一段", "第二段"]);
+        }
+    }
 
-        // Standalone messages when forward_contents is off and result.text is absent.
-        let mut unbundled = Vec::new();
-        append_media_messages(
-            &mut unbundled,
-            &result,
-            &downloader,
-            &RenderOptions {
-                forward_contents: false,
-                ..RenderOptions::default()
-            },
-            HashMap::new(),
-        )
-        .await;
-        assert_eq!(unbundled.len(), 2, "{unbundled:?}");
-        assert_eq!(unbundled[0].messages()[0].plain_text(), "第一段");
-        assert_eq!(unbundled[1].messages()[0].plain_text(), "第二段");
+    #[test]
+    fn failed_images_are_counted_in_one_notice() {
+        let failed = || Content::Image(ImageContent::new().with_url("https://cdn.example/a.jpg"));
+        let result = ParseResult::new(Platform::Weibo)
+            .with_content(failed())
+            .with_content(failed());
+
+        let (messages, _) = card_outputs(&result, &forwarding(false));
+
+        let [RenderOutput::Message(notice)] = messages.as_slice() else {
+            panic!("expected one notice, got {messages:?}");
+        };
+        assert!(notice.segments[0].is_failure_notice);
+        assert_eq!(notice.plain_text(), "2 张图片下载失败。");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_video_is_cut_off_without_affecting_the_next() {
+        let hanging = VideoContent::new().with_deferred(DeferredDownload::new(|| async {
+            std::future::pending().await
+        }));
+        let result = ParseResult::new(Platform::YouTube)
+            .with_content(Content::Video(hanging))
+            .with_content(Content::Video(
+                VideoContent::new().with_path(PathBuf::from("b.mp4")),
+            ));
+        let options = RenderOptions {
+            media_deadline: Some(Duration::from_secs(30)),
+            ..RenderOptions::default()
+        };
+
+        let (ready, pending) = card_outputs(&result, &options);
+        assert!(ready.is_empty(), "{ready:?}");
+        // Clones wait for the same download.
+        let started = tokio::time::Instant::now();
+        let (outputs, _) = tokio::join!(pending.resolve(), pending.resolve());
+
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+        let [timed_out, sent] = outputs.as_slice() else {
+            panic!("expected two outputs, got {outputs:?}");
+        };
+        let notice = &timed_out.messages()[0].segments[0];
+        assert!(notice.is_failure_notice);
+        assert!(notice.text.as_deref().unwrap().contains("上限 30 秒"));
+        assert_eq!(
+            sent.messages()[0].segments[0].segment_type,
+            SegmentType::Video
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_audio_is_fetched_within_the_duration_limit() {
+        let audio = || {
+            Content::Audio(
+                AudioContent::new().with_deferred(DeferredDownload::new(|| async {
+                    Ok(PathBuf::from("a.m4a"))
+                })),
+            )
+        };
+        let mut too_long = audio();
+        if let Content::Audio(audio) = &mut too_long {
+            audio.duration = Some(u64::MAX);
+        }
+        let result = ParseResult::new(Platform::YouTube)
+            .with_content(audio())
+            .with_content(too_long);
+
+        let (_, pending) = card_outputs(&result, &RenderOptions::default());
+        let outputs = pending.resolve().await;
+
+        let [sent, refused] = outputs.as_slice() else {
+            panic!("expected two outputs, got {outputs:?}");
+        };
+        assert_eq!(
+            sent.messages()[0].segments[0].segment_type,
+            SegmentType::Audio
+        );
+        assert!(refused.messages()[0].segments[0].is_failure_notice);
     }
 }

@@ -3,14 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
 use wreq::Client;
 use wreq::header::HeaderMap;
-use wreq::redirect::Policy;
 use wreq_util::Emulation;
 
 use crate::cache::FileCache;
 use crate::config::Config;
-use crate::constants::{CONNECT_TIMEOUT, DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT};
+use crate::constants::{DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT};
 use crate::error::DownloadError;
 use crate::http;
 
@@ -20,7 +20,10 @@ mod extensions;
 mod single_flight;
 mod transfer;
 
-use extensions::{audio_extension_from_url, image_extension_from_url, video_extension_from_url};
+use extensions::{
+    audio_extension_from_content, audio_extension_from_url, image_extension_from_url,
+    video_extension_from_url,
+};
 pub(crate) use single_flight::SingleFlight;
 use transfer::{DownloadTransfer, finalize_part, part_path};
 
@@ -47,23 +50,8 @@ pub struct StreamDownloader {
 impl StreamDownloader {
     /// Create a new StreamDownloader
     pub fn new(config: &Config, data_path: &Path) -> Result<Self, DownloadError> {
-        let client = Self::production_client_builder(config)?
-            .build()
-            .map_err(DownloadError::Http)?;
-
-        let cache_dir = Config::cache_dir(data_path);
-        let file_cache = FileCache::new(cache_dir)?;
-
-        let ffmpeg = FFmpeg::new(config.ffmpeg_path.clone());
-
-        Ok(Self {
-            client,
-            file_cache,
-            ffmpeg,
-            max_size: config.max_size_bytes(),
-            max_duration: config.duration_maximum,
-            flights: SingleFlight::default(),
-        })
+        let client = Self::production_client_builder(config)?.build()?;
+        Self::with_client(config, data_path, client)
     }
 
     /// The HTTP client builder `new` uses: browser emulation, redirect,
@@ -76,24 +64,13 @@ impl StreamDownloader {
     pub fn production_client_builder(
         config: &Config,
     ) -> Result<wreq::ClientBuilder, DownloadError> {
-        let mut client_builder = Client::builder()
-            .emulation(Emulation::Chrome131)
-            .redirect(Policy::limited(20))
-            .retry(http::transport_retry_policy())
-            .dns_resolver(http::RotatingDnsResolver::new())
-            .timeout(Duration::from_secs(DOWNLOAD_TIMEOUT))
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT))
-            .gzip(true)
-            .brotli(true);
-
-        if let Some(proxy_url) = config.proxy_url() {
-            // Refuse to start rather than silently download without the
-            // configured proxy.
-            let proxy = wreq::Proxy::all(&proxy_url).map_err(|e| invalid_proxy_error(&e))?;
-            client_builder = client_builder.proxy(proxy);
-        }
-
-        Ok(client_builder)
+        Ok(
+            http::client_builder(config, Duration::from_secs(DOWNLOAD_TIMEOUT))?
+                .emulation(Emulation::Chrome131)
+                .redirect(http::guard::redirect_policy(20))
+                .gzip(true)
+                .brotli(true),
+        )
     }
 
     /// Create a new StreamDownloader with a custom HTTP client (for testing)
@@ -104,7 +81,7 @@ impl StreamDownloader {
     ) -> Result<Self, DownloadError> {
         let cache_dir = Config::cache_dir(data_path);
         let file_cache = FileCache::new(cache_dir)?;
-        let ffmpeg = FFmpeg::new(config.ffmpeg_path.clone());
+        let ffmpeg = FFmpeg::new(config.ffmpeg_path.clone()).with_proxy(config.proxy_url());
 
         Ok(Self {
             client,
@@ -131,7 +108,7 @@ impl StreamDownloader {
         self.max_duration
     }
 
-    /// Get the maximum allowed media size in bytes.
+    /// Get the maximum allowed media size in bytes (0 = unlimited).
     pub fn max_size(&self) -> u64 {
         self.max_size
     }
@@ -173,10 +150,13 @@ impl StreamDownloader {
     /// timeout. Only [`DownloadError::is_retriable`] failures advance to the
     /// next candidate; a size or duration rejection aborts immediately because
     /// every mirror serves identical bytes.
+    ///
+    /// `extension_for_url` returns `None` for audio whose URL does not tell its
+    /// type; see [`Self::download_untyped_audio`].
     async fn download_first_available(
         &self,
         urls: &[String],
-        extension_for_url: impl Fn(&str) -> &'static str,
+        extension_for_url: impl Fn(&str) -> Option<&'static str>,
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
         let candidates = prioritize_distinct_endpoints(urls);
@@ -196,11 +176,17 @@ impl StreamDownloader {
                 continue;
             }
 
-            let extension = extension_for_url(&candidate.url);
-            match self
-                .download(&candidate.url, extension, headers.clone())
-                .await
-            {
+            let download = match extension_for_url(&candidate.url) {
+                Some(extension) => {
+                    self.download(&candidate.url, extension, headers.clone())
+                        .await
+                }
+                None => {
+                    self.download_untyped_audio(&candidate.url, headers.clone())
+                        .await
+                }
+            };
+            match download {
                 Ok(path) => {
                     if index > 0 {
                         tracing::debug!(index, url = %candidate.url, "Fell back to a backup download URL");
@@ -243,19 +229,21 @@ impl StreamDownloader {
         urls: &[String],
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
-        self.download_first_available(urls, video_extension_from_url, headers)
+        self.download_first_available(urls, |url| Some(video_extension_from_url(url)), headers)
             .await
     }
 
     /// Download an encrypted video file and decrypt it with FFmpeg.
     ///
-    /// `decryption_key` is the 32 lowercase hex characters of the CENC-AES-CTR key.
+    /// `urls` lists the same file, best first. `decryption_key` is the 32
+    /// lowercase hex characters of the CENC-AES-CTR key.
     pub async fn download_video_decrypt(
         &self,
-        url: &str,
+        urls: &[String],
         decryption_key: &str,
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
+        let url = urls.first().map(String::as_str).unwrap_or_default();
         let cache_key = FileCache::key_from_url(&format!("decrypt:{}", url));
         let output_path = self.file_cache.get_path(&cache_key, "mp4");
 
@@ -270,7 +258,9 @@ impl StreamDownloader {
         }
 
         // Download the encrypted file first
-        let encrypted_path = self.download(url, "enc.mp4", headers).await?;
+        let encrypted_path = self
+            .download_first_available(urls, |_| Some("enc"), headers)
+            .await?;
 
         // Ensure parent directory exists
         if let Some(parent) = output_path.parent() {
@@ -289,7 +279,7 @@ impl StreamDownloader {
             Err(e) => Err(e),
         };
 
-        // Only this method downloads the `enc.mp4` entry, and it does so
+        // Only this method downloads the `enc` entry, and it does so
         // under the flight held above, so no other request can be reading it.
         let _ = tokio::fs::remove_file(&encrypted_path).await;
 
@@ -312,7 +302,7 @@ impl StreamDownloader {
         urls: &[String],
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
-        self.download_first_available(urls, image_extension_from_url, headers)
+        self.download_first_available(urls, |url| Some(image_extension_from_url(url)), headers)
             .await
     }
 
@@ -322,8 +312,8 @@ impl StreamDownloader {
         url: &str,
         headers: Option<HeaderMap>,
     ) -> Result<PathBuf, DownloadError> {
-        let extension = audio_extension_from_url(url);
-        self.download(url, extension, headers).await
+        self.download_audio_candidates(&[url.to_string()], headers)
+            .await
     }
 
     /// Download an audio file, falling back through backup URLs.
@@ -334,6 +324,41 @@ impl StreamDownloader {
     ) -> Result<PathBuf, DownloadError> {
         self.download_first_available(urls, audio_extension_from_url, headers)
             .await
+    }
+
+    /// Download audio whose URL does not tell its type, and name the file after
+    /// what it contains.
+    async fn download_untyped_audio(
+        &self,
+        url: &str,
+        headers: Option<HeaderMap>,
+    ) -> Result<PathBuf, DownloadError> {
+        let cache_key = FileCache::key_from_url(url);
+
+        // Only this method uses the `audio` entry, and it does so under this
+        // flight, so no other request can be reading the file it renames.
+        let flight_key = self.file_cache.get_path(&cache_key, "untyped");
+        let _flight = self.flights.acquire(&flight_key.to_string_lossy()).await;
+
+        if let Some(cached_path) = ["m4a", "mp3"]
+            .iter()
+            .find_map(|extension| self.file_cache.get(&cache_key, extension))
+        {
+            tracing::debug!("Cache hit for {}", url);
+            return Ok(cached_path);
+        }
+
+        let downloaded = self.download(url, "audio", headers).await?;
+        let mut head = Vec::new();
+        tokio::fs::File::open(&downloaded)
+            .await?
+            .take(8)
+            .read_to_end(&mut head)
+            .await?;
+        let output_path = self
+            .file_cache
+            .get_path(&cache_key, audio_extension_from_content(&head));
+        finalize_part(Ok(()), &downloaded, &output_path).await
     }
 
     /// Download and merge video + audio streams
@@ -390,8 +415,8 @@ impl StreamDownloader {
         let audio_headers = headers;
 
         let (video_result, audio_result) = tokio::join!(
-            self.download_first_available(video_urls, |_| "m4v", video_headers),
-            self.download_first_available(audio_urls, |_| "m4a", audio_headers)
+            self.download_first_available(video_urls, |_| Some("m4v"), video_headers),
+            self.download_first_available(audio_urls, |_| Some("m4a"), audio_headers)
         );
 
         let video_path = video_result?;
@@ -503,7 +528,7 @@ impl StreamDownloader {
     /// when every input stayed under it.
     async fn check_output_size(&self, path: &Path) -> Result<(), DownloadError> {
         let size = tokio::fs::metadata(path).await?.len();
-        if size > self.max_size {
+        if self.max_size > 0 && size > self.max_size {
             tracing::warn!(
                 size,
                 limit = self.max_size,
@@ -711,7 +736,11 @@ struct DownloadCandidate {
 }
 
 fn is_connect_error(error: &DownloadError) -> bool {
-    matches!(error, DownloadError::Http(err) if err.is_connect())
+    match error {
+        DownloadError::Http(error) => error.is_connect(),
+        DownloadError::Blocked(_) => true,
+        _ => false,
+    }
 }
 
 /// Deduplicate `urls` and place the first candidate of each distinct
@@ -748,18 +777,6 @@ fn prioritize_distinct_endpoints(urls: &[String]) -> Vec<DownloadCandidate> {
 
     primary_hosts.extend(repeat_hosts);
     primary_hosts
-}
-
-/// Describe an unusable `proxy` setting without echoing the URL itself,
-/// which may carry credentials.
-fn invalid_proxy_error(error: &wreq::Error) -> DownloadError {
-    let reason = std::error::Error::source(error)
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "unparsable URL".to_string());
-    DownloadError::InvalidUrl(format!(
-        "config `proxy` is not a valid proxy URL ({reason}); expected e.g. \
-         http://127.0.0.1:7890 or socks5://127.0.0.1:1080"
-    ))
 }
 
 #[cfg(test)]

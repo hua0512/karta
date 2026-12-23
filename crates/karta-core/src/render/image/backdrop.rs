@@ -125,7 +125,7 @@ impl Backdrop {
             // perimeter and partially covered corner pixels need a page layer
             // beneath the shadow and antialiased paper edges.
             let inset = mask
-                .row(y - bounds.top() as u32, bounds.height(), false)
+                .row(y - bounds.top() as u32, bounds.height())
                 .map_or(0, |edge| edge.inset) as usize;
             self.paint_row(
                 row,
@@ -157,7 +157,7 @@ impl Backdrop {
         let top = bounds.top() as u32;
         let bottom = bounds.bottom() as u32;
         for y in top..=bottom {
-            let edge = mask.row(y - top, bounds.height(), false);
+            let edge = mask.row(y - top, bounds.height());
             let inset = edge.map_or(0, |row| row.inset) as usize;
             // Layout must not create pale text bands or dark photo panels.
             // The same blurred field and frost continue beneath every section;

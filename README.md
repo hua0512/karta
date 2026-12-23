@@ -8,7 +8,7 @@
 
 A fast, lightweight social-media link preview bot for QQ (OneBot V11) and standalone CLI across **16 platforms**.
 
-[![Version](https://img.shields.io/badge/Version-v0.1.0-f97316?style=flat-square)](https://github.com/hua0512/karta/releases)
+[![Version](https://img.shields.io/github/v/release/hua0512/karta?style=flat-square&label=Version&color=f97316)](https://github.com/hua0512/karta/releases)
 [![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white)](docs/deployment.md)
 [![Platforms](https://img.shields.io/badge/Platforms-16_Supported-10b981?style=flat-square)](#supported-platforms)
 [![Docs](https://img.shields.io/badge/Docs-Online_Guide-f59e0b?style=flat-square&logo=bookstack&logoColor=white)](https://hua0512.github.io/karta/)

@@ -17,7 +17,7 @@ use super::types::{FontInfo, RenderResources, SectionData};
 use super::utils::paste_image;
 
 fn paper_washes(image: &mut RgbaImage, theme: &CardTheme, bounds: Rect) {
-    corners::fill(image, bounds, PAPER_RADIUS, false, |y| {
+    corners::fill(image, bounds, PAPER_RADIUS, |y| {
         let top_amount = (1.0 - y as f32 / 205.0).clamp(0.0, 1.0);
         let bottom_amount = (1.0 - (bounds.height() - y) as f32 / 100.0).clamp(0.0, 1.0);
         let top_amount = top_amount * top_amount * (3.0 - 2.0 * top_amount);

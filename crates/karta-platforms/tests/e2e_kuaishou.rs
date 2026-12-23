@@ -3,8 +3,14 @@
 
 use karta_core::error::ParserError;
 use karta_core::{Platform, data::Content};
-use serde_json::json;
+use serde_json::{Value, json};
 use test_harness::{FakeUpstream, Reply, TempApp};
+
+fn share_page(state: &str) -> Reply {
+    Reply::ok().content_type("text/html").body(format!(
+        "<html><script>window.INIT_STATE = {state};(function() {{}})()</script></html>"
+    ))
+}
 
 #[tokio::test]
 async fn short_link_redirects_cross_host_and_long_video_is_read_as_photo() {
@@ -15,11 +21,10 @@ async fn short_link_redirects_cross_host_and_long_video_is_read_as_photo() {
             "https://v.m.chenzhongtech.com/fw/long-video/3xabc?fid=1",
         ));
     let landing = fake.route("v.m.chenzhongtech.com", "GET", "/fw/long-video/3xabc");
-    let state = include_str!("fixtures/kuaishou_init_state.json");
     let page = fake
         .route("v.m.chenzhongtech.com", "GET", "/fw/photo/3xabc?fid=1")
-        .reply(Reply::ok().content_type("text/html").body(format!(
-            "<html><script>window.INIT_STATE = {state};(function() {{}})()</script></html>"
+        .reply(share_page(include_str!(
+            "fixtures/kuaishou_init_state.json"
         )));
     let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
 
@@ -38,20 +43,23 @@ async fn short_link_redirects_cross_host_and_long_video_is_read_as_photo() {
     );
     assert_eq!(
         result.author.as_ref().and_then(|a| a.avatar.as_deref()),
-        Some("https://tx2.a.yximgs.com/test_avatar.jpg")
+        Some("https://p22.a.yximgs.com/uhead/test_avatar.jpg")
     );
     let [Content::Video(video)] = result.contents.as_slice() else {
         panic!("expected one video: {:?}", result.contents);
     };
     assert_eq!(
-        video.url.as_deref(),
-        Some("https://txmov2.a.yximgs.com/test_video.mp4")
+        video.url_candidates(),
+        [
+            "https://tymov2.a.kwimgs.com/upic/test_video.mp4?tt=b",
+            "https://txmov2.a.kwimgs.com/upic/test_video.mp4?tt=b",
+        ]
     );
     assert_eq!(
         video.cover.as_deref(),
-        Some("https://p3.a.yximgs.com/test_cover.jpg")
+        Some("https://p2.a.yximgs.com/upic/test_video_cover.jpg")
     );
-    assert_eq!(video.duration, Some(15));
+    assert_eq!(video.duration, Some(11));
     assert_eq!(short.hits(), 1);
     assert_eq!(landing.hits(), 1);
     assert_eq!(page.hits(), 1);
@@ -60,6 +68,51 @@ async fn short_link_redirects_cross_host_and_long_video_is_read_as_photo() {
         Some("https://v.kuaishou.com/")
     );
     fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn image_post_has_every_picture_with_its_cdns() {
+    let state = include_str!("fixtures/kuaishou_atlas_state.json");
+    let mut without_atlas: Value = serde_json::from_str(state).unwrap();
+    without_atlas["request3"]["photo"]["ext_params"]["atlas"] = Value::Null;
+    let picture = |name: &str| {
+        ["p4", "p2"].map(|cdn| format!("https://{cdn}.a.yximgs.com/ufile/atlas/{name}.webp"))
+    };
+    let cover =
+        ["p4", "p2"].map(|cdn| format!("https://{cdn}.a.yximgs.com/upic/test_atlas_cover.jpg"));
+    let cases = [
+        (
+            state.to_string(),
+            vec![picture("test_0"), picture("test_1"), picture("test_2")],
+        ),
+        // The cover is all there is without the list.
+        (without_atlas.to_string(), vec![cover]),
+    ];
+
+    for (state, expected) in cases {
+        let fake = FakeUpstream::start().await;
+        fake.route("v.m.chenzhongtech.com", "GET", "/fw/photo/3xabc")
+            .reply(share_page(&state));
+        let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
+
+        let result = engine
+            .parse("https://v.m.chenzhongtech.com/fw/photo/3xabc")
+            .await
+            .unwrap()
+            .expect("kuaishou link matches");
+
+        assert_eq!(result.title.as_deref(), Some("快手测试图集标题"));
+        assert_eq!(result.tags, ["测试"]);
+        let images: Vec<_> = result
+            .contents
+            .iter()
+            .map(|content| match content {
+                Content::Image(image) => image.url_candidates(),
+                other => panic!("unexpected content: {other:?}"),
+            })
+            .collect();
+        assert_eq!(images, expected);
+    }
 }
 
 #[tokio::test]

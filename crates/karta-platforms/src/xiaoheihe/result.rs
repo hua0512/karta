@@ -3,6 +3,7 @@ use karta_core::data::{Author, Content, ImageContent, ParseResult, VideoContent}
 
 use super::game::GameType;
 use super::media::{dedupe_images, extract_text_and_media_from_entities, optimize_image_url};
+use crate::gallery::limit_images;
 
 pub(super) fn build_bbs_result(link: &serde_json::Value, link_id: &str) -> ParseResult {
     let title = link
@@ -77,6 +78,7 @@ pub(super) fn build_bbs_result(link: &serde_json::Value, link_id: &str) -> Parse
         }
     }
 
+    limit_images(&mut result);
     result
 }
 
@@ -149,13 +151,16 @@ fn user_avatar(link: &serde_json::Value) -> Option<&str> {
 fn add_price_metadata(result: &mut ParseResult, game: &serde_json::Value, game_type: GameType) {
     match game_type {
         GameType::Pc => {
-            if let Some(price) = game.pointer("/price/current") {
-                let price_str = if let Some(price) = price.as_f64() {
-                    if price > 0.0 {
-                        format!("¥{price:.0}")
-                    } else {
-                        "免费".to_string()
-                    }
+            // Null for games without a price, e.g. unreleased ones: that is
+            // not the same as free.
+            let price = game.pointer("/price/current").and_then(|price| {
+                price
+                    .as_f64()
+                    .or_else(|| price.as_str()?.trim().parse::<f64>().ok())
+            });
+            if let Some(price) = price {
+                let price_str = if price > 0.0 {
+                    format!("¥{price:.0}")
                 } else {
                     "免费".to_string()
                 };

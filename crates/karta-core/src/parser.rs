@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -63,6 +64,16 @@ pub trait Parser: Send + Sync {
     /// Patterns this parser recognizes in input text.
     fn patterns(&self) -> &[RegisteredPattern];
 
+    /// Domains this parser reads, when it also accepts ids without a host
+    /// (`BV1xx411c7mD`).
+    ///
+    /// Tokens in other sites' URLs can look like such an id, so with domains
+    /// given, a match inside the URL of any other site is ignored. Leave it
+    /// empty when every pattern names its host.
+    fn domains(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Parse content from a match result.
     async fn parse(&self, match_result: MatchResult<'_>) -> Result<ParseResult>;
 }
@@ -71,9 +82,8 @@ pub trait Parser: Send + Sync {
 struct PatternEntry {
     // Hold a clone of the Arc so search() can return it cheaply.
     parser: Arc<dyn Parser>,
-    pattern_name: &'static str,
-    // Regex::clone is cheap (Arc internally).
-    regex: Regex,
+    // Cheap to clone: `Regex` is an Arc internally.
+    pattern: RegisteredPattern,
 }
 
 /// Parser registry that holds all platform parsers
@@ -97,8 +107,7 @@ impl ParserRegistry {
                 pattern_strs.push(pat.regex.as_str());
                 patterns.push(PatternEntry {
                     parser: parser.clone(),
-                    pattern_name: pat.name,
-                    regex: pat.regex.clone(),
+                    pattern: pat.clone(),
                 });
             }
         }
@@ -123,28 +132,25 @@ impl ParserRegistry {
     /// Returns the parser and a `MatchResult` on success. The `MatchResult`
     /// borrows only from `text`, not from the registry.
     pub fn search<'t>(&self, text: &'t str) -> Option<(Arc<dyn Parser>, MatchResult<'t>)> {
-        let matches = self.pattern_set.matches(text);
-        for idx in matches.iter() {
-            let entry = self.patterns.get(idx)?;
-            if let Some(captures) = entry.regex.captures(text) {
-                let match_result = MatchResult::from_captures(entry.pattern_name, &captures);
-                return Some((entry.parser.clone(), match_result));
-            }
+        let found = self.pattern_set.matches(text).iter().find_map(|idx| {
+            let entry = &self.patterns[idx];
+            let matched = entry.pattern.find(text, entry.parser.domains())?;
+            Some((entry.parser.clone(), matched))
+        });
+        if found.is_none() {
+            tracing::trace!("No pattern matched");
         }
-        tracing::trace!("No pattern matched");
-        None
+        found
     }
 
-    /// Check whether any registered pattern matches, without extracting captures.
+    /// Check whether [`Self::search`] finds anything.
     pub fn is_match(&self, text: &str) -> bool {
-        self.pattern_set.is_match(text)
+        self.search(text).is_some()
     }
 
-    /// Identify the platform of the first matching pattern (in precedence
-    /// order), without extracting captures.
+    /// Platform of the parser [`Self::search`] picks.
     pub fn matched_platform(&self, text: &str) -> Option<Platform> {
-        let idx = self.pattern_set.matches(text).iter().next()?;
-        self.patterns.get(idx).map(|entry| entry.parser.platform())
+        self.search(text).map(|(parser, _)| parser.platform())
     }
 
     /// Get all registered parsers
@@ -159,7 +165,7 @@ impl ParserRegistry {
 /// ```ignore
 /// let patterns = karta_core::patterns![
 ///     "bv" => r"BV[0-9a-zA-Z]{10}",
-///     "av" => r"av(\d+)",
+///     "av" => r"av([0-9]+)",
 /// ];
 /// ```
 #[macro_export]
@@ -170,6 +176,7 @@ macro_rules! patterns {
 }
 
 /// A registered pattern
+#[derive(Clone)]
 pub struct RegisteredPattern {
     pub name: &'static str,
     pub regex: Regex,
@@ -183,16 +190,138 @@ impl RegisteredPattern {
         let regex = Regex::new(pattern).expect("valid registered pattern regex");
         Self { name, regex }
     }
+
+    /// First match in `text` that is not part of another site's URL.
+    ///
+    /// `domains` are the parser's own (see [`Parser::domains`]); when empty,
+    /// the first match counts wherever it is.
+    pub fn find<'t>(&self, text: &'t str, domains: &[&str]) -> Option<MatchResult<'t>> {
+        self.regex
+            .captures_iter(text)
+            .find(|captures| {
+                domains.is_empty()
+                    || captures
+                        .get(0)
+                        .is_some_and(|matched| !in_foreign_url(text, matched.range(), domains))
+            })
+            .map(|captures| MatchResult::from_captures(self.name, &captures))
+    }
 }
 
-/// Try to match text against a parser's patterns (test helper).
+/// Whether `range` lies in the path or query of a URL outside `domains`.
 ///
-/// Returns `(pattern_name, MatchResult)` on first match.
-pub fn try_match_parser<'a>(parser: &'a dyn Parser, text: &'a str) -> Option<MatchResult<'a>> {
-    for pat in parser.patterns() {
-        if let Some(captures) = pat.regex.captures(text) {
-            return Some(MatchResult::from_captures(pat.name, &captures));
+/// A match that names one of `domains` itself is a link of its own, even as a
+/// parameter of another URL.
+fn in_foreign_url(text: &str, range: Range<usize>, domains: &[&str]) -> bool {
+    let matched = &text[range.clone()];
+    if domains.iter().any(|domain| matched.contains(domain)) {
+        return false;
+    }
+    url_host_before(text, range.start).is_some_and(|host| {
+        !domains.iter().any(|domain| {
+            host.strip_suffix(domain)
+                .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        })
+    })
+}
+
+/// Lower-case host of the URL whose path or query contains byte `position`.
+///
+/// URLs may lack a scheme (`www.example.com/x`), and one nested in another
+/// URL's query counts as the innermost.
+fn url_host_before(text: &str, position: usize) -> Option<String> {
+    let before = &text[..position];
+    // Whitespace, quotes and CJK text end a URL.
+    let start = before
+        .rfind(|c: char| !c.is_ascii_graphic() || matches!(c, '"' | '<' | '>'))
+        .map_or(0, |index| {
+            index + before[index..].chars().next().map_or(0, char::len_utf8)
+        });
+    let url = &before[start..];
+
+    let (authority, has_scheme) = match url.rfind("://") {
+        Some(index) => (&url[index + 3..], true),
+        None => (
+            url.trim_start_matches(|c: char| !c.is_ascii_alphanumeric()),
+            false,
+        ),
+    };
+    let end = authority.find(['/', '?', '#'])?;
+    let host = authority[..end].rsplit('@').next()?;
+    let host = host.split(':').next()?.to_ascii_lowercase();
+
+    let is_domain = host.rsplit_once('.').is_some_and(|(_, tld)| {
+        tld.len() >= 2 && tld.bytes().all(|byte| byte.is_ascii_alphabetic())
+    });
+    (has_scheme || is_domain).then_some(host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BareIds(Vec<RegisteredPattern>);
+
+    #[async_trait]
+    impl Parser for BareIds {
+        fn platform(&self) -> Platform {
+            Platform::Bilibili
+        }
+
+        fn patterns(&self) -> &[RegisteredPattern] {
+            &self.0
+        }
+
+        fn domains(&self) -> &'static [&'static str] {
+            &["home.com"]
+        }
+
+        async fn parse(&self, _: MatchResult<'_>) -> Result<ParseResult> {
+            unreachable!("only matching is tested")
         }
     }
-    None
+
+    #[test]
+    fn bare_ids_are_ignored_inside_other_sites_urls() {
+        let registry = ParserRegistry::new(vec![Arc::new(BareIds(crate::patterns![
+            "bare" => r"ID([0-9])",
+            "page" => r"home\.com/page/([0-9])",
+        ]))]);
+
+        for (text, id) in [
+            ("ID1", "1"),
+            ("看ID1这个", "1"),
+            ("and/or ID1", "1"),
+            ("v1.2/ID1", "1"),
+            ("https://home.com/v/ID1", "1"),
+            ("https://WWW.Home.com:443/v?id=ID1", "1"),
+            ("www.home.com/ID1", "1"),
+            // The bare id after a foreign link is still found.
+            ("https://other.com/?t=ID1 ID2", "2"),
+            ("https://other.com/x，ID2", "2"),
+            // Links to the parser's own site inside another URL.
+            ("https://other.com/?to=https://home.com/v/ID1", "1"),
+            ("https://other.com/?to=home.com/page/3", "3"),
+        ] {
+            let (_, matched) = registry
+                .search(text)
+                .unwrap_or_else(|| panic!("no match in {text:?}"));
+            assert_eq!(matched.group(1), Some(id), "{text:?}");
+            assert!(registry.is_match(text), "{text:?}");
+        }
+
+        for text in [
+            "https://other.com/v/ID1",
+            "看https://other.com/?t=ID1",
+            "(www.other.com/v/ID1)",
+            "https://nothome.com/ID1",
+            "https://home.com.other.net/ID1",
+            "https://home.com@other.net/ID1",
+            "http://127.0.0.1/ID1",
+        ] {
+            assert!(registry.search(text).is_none(), "{text:?}");
+            assert!(!registry.is_match(text), "{text:?}");
+            assert_eq!(registry.matched_platform(text), None, "{text:?}");
+        }
+    }
 }

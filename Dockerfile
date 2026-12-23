@@ -27,8 +27,11 @@ RUN cargo build --locked --release -p karta --features ytdlp
 # ── Stage 3: Runtime ─────────────────────────────────────────────────────────
 FROM debian:bookworm-slim
 
+# The Noto fonts draw the scripts the bundled card font lacks, such as Korean,
+# Thai and Arabic.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates ffmpeg fonts-noto-cjk fonts-noto-core \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

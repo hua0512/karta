@@ -50,7 +50,7 @@ impl KuaishouParser {
             .send()
             .await?;
 
-        let html = response.text().await?;
+        let html = http::checked_text(response).await?;
 
         let state = extract_init_state(&html)?;
         build_state_result(&state)

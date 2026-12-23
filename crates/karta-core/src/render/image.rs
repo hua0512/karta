@@ -9,6 +9,7 @@ mod controls;
 mod corners;
 mod draw;
 pub mod emoji;
+mod fallback;
 mod font;
 mod metadata;
 mod palette;
@@ -24,16 +25,18 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use image::{ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbImage, RgbaImage};
 use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 
 use crate::constants::Platform;
 use crate::data::{Content, ParseResult};
+use crate::deadline;
 use crate::download::SharedDownloader;
 use crate::error::RenderResult;
 use crate::message::{MessageOutput, MessageSegment, RenderOutput};
@@ -41,12 +44,15 @@ use crate::message::{MessageOutput, MessageSegment, RenderOutput};
 use self::constants::*;
 use self::draw::draw_sections;
 use self::emoji::{EmojiConfig, EmojiSource};
-use self::sections::{calculate_sections, calculate_total_height};
-use self::text::EmojiImageMap;
+use self::fallback::FallbackFonts;
+use self::sections::{calculate_sections, calculate_total_height, limit_height};
+use self::text::{EmojiImageMap, drawable_part};
 use self::types::*;
 use self::utils::*;
 
-use super::{RenderOptions, Renderer, hydrate_media, hydrate_media_for_render, save_png_to_cache};
+use super::hydrate::{HydrateFor, hydrate};
+use super::media::card_media;
+use super::{PendingMedia, RenderOptions, Rendered, Renderer, save_png_to_cache};
 
 /// Global default resources (loaded once)
 static RESOURCES: OnceLock<Arc<RenderResources>> = OnceLock::new();
@@ -59,11 +65,18 @@ const EMOJI_FETCH_CONCURRENCY: usize = 4;
 /// with whatever fetched in time, text glyphs covering the rest.
 const EMOJI_PREFETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Cards drawn at the same time in the whole process. A card whose request
+/// timed out counts until it is finished, as nothing can stop its thread.
+static CARD_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(1, |count| count.get());
+    Arc::new(Semaphore::new(cpus.min(4)))
+});
+
 /// Advanced image card renderer
 pub struct ImageRenderer {
     data_path: PathBuf,
     options: RenderOptions,
-    emoji_source: EmojiSource,
+    emoji_source: Arc<EmojiSource>,
     resources: Arc<RenderResources>,
 }
 
@@ -71,8 +84,8 @@ impl ImageRenderer {
     /// Create a new image renderer.
     ///
     /// Emoji settings (enabled flag, style, and custom CDN URL) come from
-    /// `options`; use [`Self::with_emoji_config`] for full control over the
-    /// emoji configuration (e.g. a custom cache directory).
+    /// `options`; use [`Self::with_emoji_source`] for full control over the
+    /// emoji source (e.g. a custom cache directory).
     pub fn new(data_path: PathBuf, options: RenderOptions) -> Self {
         let emoji_config = EmojiConfig {
             style: options.emoji_style.into(),
@@ -80,14 +93,14 @@ impl ImageRenderer {
             cache_dir: EmojiConfig::default_cache_dir(&data_path),
             enabled: options.emoji_enabled,
         };
-        Self::with_emoji_config(data_path, options, emoji_config)
+        Self::with_emoji_source(data_path, options, EmojiSource::new(emoji_config))
     }
 
-    /// Create a new image renderer with a full emoji configuration.
-    pub fn with_emoji_config(
+    /// Create a new image renderer that takes emoji images from `emoji_source`.
+    pub fn with_emoji_source(
         data_path: PathBuf,
         options: RenderOptions,
-        emoji_config: EmojiConfig,
+        emoji_source: EmojiSource,
     ) -> Self {
         let default_resources =
             Arc::clone(RESOURCES.get_or_init(|| Arc::new(load_resources(&data_path))));
@@ -97,7 +110,10 @@ impl ImageRenderer {
             .map(str::trim)
             .filter(|font| !font.is_empty())
             .and_then(|custom_font| {
-                let font = load_custom_font(&data_path, custom_font)?;
+                let default_font = default_resources.fonts.text.font.face().clone();
+                let font = load_custom_font(&data_path, custom_font)?.with_fallback(
+                    FallbackFonts::new(vec![default_font], FallbackFonts::default_dirs(&data_path)),
+                );
                 let fonts = FontSet::new(font);
                 let repost_fonts = fonts.repost();
                 Some(Arc::new(RenderResources {
@@ -110,23 +126,17 @@ impl ImageRenderer {
         Self {
             data_path,
             options,
-            emoji_source: EmojiSource::new(emoji_config),
+            emoji_source: Arc::new(emoji_source),
             resources,
         }
     }
 
     /// Render a parse result to a PNG image
-    async fn render_card(
-        &self,
-        result: &ParseResult,
-        _downloader: &SharedDownloader,
-    ) -> RenderResult<Vec<u8>> {
+    async fn render_card(&self, result: &ParseResult) -> RenderResult<Vec<u8>> {
         self.render_card_with(result, |image| {
             let mut buffer = Cursor::new(Vec::new());
             // Cards are fully opaque: encode as RGB8 to skip compressing a constant alpha channel.
-            image::DynamicImage::ImageRgba8(image)
-                .into_rgb8()
-                .write_to(&mut buffer, ImageFormat::Png)?;
+            into_opaque(image).write_to(&mut buffer, ImageFormat::Png)?;
             Ok(buffer.into_inner())
         })
         .await
@@ -145,7 +155,8 @@ impl ImageRenderer {
         result: &ParseResult,
         downloader: &SharedDownloader,
     ) -> RenderResult<ParseResult> {
-        hydrate_media(result.clone(), downloader, &self.options).await
+        let hydrated = hydrate(result.clone(), downloader, &self.options, HydrateFor::Card);
+        Ok(hydrated.await.result)
     }
 
     async fn render_card_with<T, F>(&self, result: &ParseResult, finish: F) -> RenderResult<T>
@@ -163,7 +174,9 @@ impl ImageRenderer {
         let result = result.clone();
         let header_style = self.options.image_header_style;
         let theme_mode = self.options.image_theme_mode;
+        let slot = Arc::clone(&CARD_SLOTS).acquire_owned().await;
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let img = create_card_image_sync(
                 &result,
                 &resources,
@@ -200,10 +213,15 @@ impl ImageRenderer {
         // Completed fetches land in the map incrementally so a timeout still
         // keeps everything that resolved in time.
         let map = Mutex::new(EmojiImageMap::new());
-        let source = &self.emoji_source;
-        let prefetch = stream::iter(emojis.into_iter().map(|emoji| async move {
-            let image = source.get_emoji_image(&emoji).await;
-            (emoji, image)
+        let prefetch = stream::iter(emojis.into_iter().map(|emoji| {
+            let source = Arc::clone(&self.emoji_source);
+            // A task of its own finishes after the card stopped waiting, so the
+            // next card has the image or knows that the CDN is down.
+            let fetch = tokio::spawn(async move {
+                let image = source.get_emoji_image(&emoji).await;
+                (emoji, image)
+            });
+            async move { fetch.await.unwrap_or_default() }
         }))
         .buffer_unordered(EMOJI_FETCH_CONCURRENCY)
         .for_each(|(emoji, image)| {
@@ -213,12 +231,13 @@ impl ImageRenderer {
             std::future::ready(())
         });
 
-        if tokio::time::timeout(EMOJI_PREFETCH_TIMEOUT, prefetch)
-            .await
-            .is_err()
-        {
+        // Drawing needs some of the request's time, too.
+        let limit = deadline::remaining().map_or(EMOJI_PREFETCH_TIMEOUT, |left| {
+            EMOJI_PREFETCH_TIMEOUT.min(left / 2)
+        });
+        if tokio::time::timeout(limit, prefetch).await.is_err() {
             tracing::warn!(
-                "Emoji prefetch timed out after {EMOJI_PREFETCH_TIMEOUT:?}; \
+                "Emoji prefetch timed out after {limit:?}; \
                  rendering card with partial emoji set"
             );
         }
@@ -271,7 +290,7 @@ fn collect_unique_emojis(result: &ParseResult) -> Vec<String> {
 
     let mut emojis: Vec<String> = Vec::new();
     for text in &texts {
-        for found in emoji::find_emojis(text) {
+        for found in emoji::find_emojis(drawable_part(text)) {
             if !emojis.contains(&found.emoji) {
                 emojis.push(found.emoji);
             }
@@ -293,8 +312,7 @@ fn create_card_image_sync(
 
     // Calculate sections
     let stage_start = Instant::now();
-    let sections = calculate_sections(result, content_width, resources, !is_main);
-    let layout_time = stage_start.elapsed();
+    let mut sections = calculate_sections(result, content_width, resources, !is_main);
 
     // Calculate total height
     let brand_height = if is_main && result.author.is_none() {
@@ -302,9 +320,15 @@ fn create_card_image_sync(
     } else {
         0
     };
-    let card_height = calculate_total_height(&sections)
-        + brand_height
-        + if is_main { SHADOW_BOTTOM_PADDING } else { 0 };
+    let extra_height = brand_height + if is_main { SHADOW_BOTTOM_PADDING } else { 0 };
+    limit_height(
+        &mut sections,
+        content_width,
+        MAX_CARD_HEIGHT - extra_height,
+        resources,
+    );
+    let card_height = calculate_total_height(&sections) + extra_height;
+    let layout_time = stage_start.elapsed();
 
     // Create canvas
     let stage_start = Instant::now();
@@ -361,84 +385,67 @@ fn create_card_image_sync(
     Ok(img)
 }
 
+/// Drop the alpha channel within the same buffer: a tall card takes up to 50 MB.
+fn into_opaque(image: RgbaImage) -> RgbImage {
+    let (width, height) = image.dimensions();
+    let mut pixels = image.into_raw();
+    let count = pixels.len() / 4;
+    for index in 0..count {
+        pixels.copy_within(index * 4..index * 4 + 3, index * 3);
+    }
+    pixels.truncate(count * 3);
+    RgbImage::from_raw(width, height, pixels).expect("three bytes per pixel")
+}
+
 #[async_trait]
 impl Renderer for ImageRenderer {
     async fn render(
         &self,
         result: &ParseResult,
         downloader: &SharedDownloader,
-    ) -> RenderResult<Vec<RenderOutput>> {
-        let mut messages = Vec::new();
+    ) -> RenderResult<Rendered> {
+        let hydrated = hydrate(result.clone(), downloader, &self.options, HydrateFor::Card).await;
+        let post = hydrated.result;
 
-        let hydrated_media =
-            hydrate_media_for_render(result.clone(), downloader, &self.options).await?;
-        let hydrated = hydrated_media.result;
-        let resolved_videos = hydrated_media.resolved_videos;
-
-        // Render card image
-        match self.render_card(&hydrated, downloader).await {
-            Ok(png_data) => {
-                // Save to cache and send as file
-                match save_png_to_cache(&png_data, &hydrated, &self.data_path).await {
-                    Ok(path) => {
-                        messages.push(RenderOutput::Message(MessageOutput::from_segment(
-                            MessageSegment::image_file(path),
-                        )));
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to save card to cache: {}", e);
-                        // Fallback to text renderer
-                        let text_renderer = super::text::TextRenderer::new(self.options.clone());
-                        return text_renderer.render(&hydrated, downloader).await;
-                    }
-                }
-            }
+        let card = match self.render_card(&post).await {
+            Ok(png) => save_png_to_cache(png, &self.data_path).await,
+            Err(e) => Err(e),
+        };
+        let card = match card {
+            Ok(path) => path,
             Err(e) => {
-                tracing::warn!("Failed to render card: {}", e);
-                // Fallback to text renderer
+                tracing::warn!("Failed to render card, falling back to text: {e}");
                 let text_renderer = super::text::TextRenderer::new(self.options.clone());
-                return text_renderer.render(&hydrated, downloader).await;
+                return text_renderer.render(&post, downloader).await;
             }
-        }
+        };
 
-        if self.options.append_url
-            && let Some(url) = &hydrated.url
-        {
-            messages.push(RenderOutput::Message(MessageOutput::from_segment(
-                MessageSegment::text(url),
-            )));
+        let mut ready: Vec<RenderOutput> =
+            vec![MessageOutput::from_segment(MessageSegment::image_file(card)).into()];
+        if let Some(url) = post.url.as_ref().filter(|_| self.options.append_url) {
+            ready.push(MessageOutput::from_text(url).into());
         }
-
-        // Also send media files
+        let mut pending = PendingMedia::default();
         if self.options.download_media {
-            super::append_media_messages(
-                &mut messages,
-                &hydrated,
-                downloader,
-                &self.options,
-                resolved_videos,
-            )
-            .await;
+            let (media, rest) =
+                card_media(&post, downloader, &self.options, hydrated.started_videos);
+            ready.extend(media);
+            pending = rest;
         }
-
         if self.options.use_base64 {
-            for output in &mut messages {
-                for msg in output.messages_mut() {
-                    for seg in &mut msg.segments {
-                        let _ = seg.to_base64().await;
-                    }
-                }
-            }
+            super::encode_base64(&mut ready).await;
         }
-
-        Ok(messages)
+        Ok(Rendered { ready, pending })
     }
 }
 
 /// Load all resources (fonts and logos)
 fn load_resources(data_path: &Path) -> RenderResources {
     // Load font
-    let font = load_font(data_path);
+    let font = load_font(data_path).with_fallback(FallbackFonts::new(
+        Vec::new(),
+        FallbackFonts::default_dirs(data_path),
+    ));
     let fonts = FontSet::new(font);
     let repost_fonts = fonts.repost();
 
@@ -627,5 +634,70 @@ mod tests {
         std::fs::write(&broken, b"not a font").unwrap();
         assert!(load_custom_font(dir.path(), "broken.ttf").is_none());
         assert!(load_custom_font(dir.path(), "missing.ttf").is_none());
+    }
+
+    #[test]
+    fn default_font_fills_in_for_a_custom_font() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latin.ttf");
+        std::fs::write(&path, fallback::tests::font_with(&[('A', '国')])).unwrap();
+        let line = |custom_font: Option<&Path>, text: &str| {
+            let options = RenderOptions {
+                custom_font: custom_font.map(|path| path.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let renderer = ImageRenderer::new(dir.path().to_path_buf(), options);
+            let mut image = RgbaImage::new(200, 40);
+            let ink = image::Rgba([0, 0, 0, 255]);
+            let font = &renderer.resources.fonts.text.font;
+            font.draw(&mut image, ink, 0, 0, 24.0, text);
+            image
+        };
+        assert_eq!(line(Some(&path), "中A文"), line(None, "中国文"));
+    }
+
+    #[tokio::test]
+    async fn abandoned_cards_count_until_they_are_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = RenderOptions {
+            emoji_enabled: false,
+            ..Default::default()
+        };
+        let renderer = ImageRenderer::new(dir.path().to_path_buf(), options);
+        let post = ParseResult::new(Platform::Weibo).with_text("正文");
+
+        // Take every slot with a card that nobody waits for any more.
+        let cpus = std::thread::available_parallelism().map_or(1, |count| count.get());
+        let mut unfinished = Vec::new();
+        for _ in 0..cpus.min(4) {
+            let (started, has_started) = tokio::sync::oneshot::channel();
+            let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+            let card = renderer.render_card_with(&post, move |_| {
+                started.send(()).unwrap();
+                may_finish.recv().unwrap();
+                Ok(())
+            });
+            tokio::select! {
+                _ = card => unreachable!("the card waits for `finish`"),
+                started = has_started => started.unwrap(),
+            }
+            unfinished.push(finish);
+        }
+
+        let mut next = std::pin::pin!(renderer.render_card(&post));
+        let wait = Duration::from_millis(300);
+        assert!(tokio::time::timeout(wait, &mut next).await.is_err());
+        unfinished.pop().unwrap().send(()).unwrap();
+        next.await.unwrap();
+        for finish in unfinished {
+            finish.send(()).unwrap();
+        }
+    }
+
+    #[test]
+    fn dropping_the_alpha_channel_keeps_the_colours() {
+        let image = RgbaImage::from_fn(7, 5, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
+        let expected = image::DynamicImage::from(image.clone()).into_rgb8();
+        assert_eq!(into_opaque(image), expected);
     }
 }

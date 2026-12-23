@@ -1,6 +1,7 @@
 //! Instagram post/reel REST, GraphQL, and embed fallback flow.
 
 use karta_core::data::ParseResult;
+use karta_core::deadline;
 use karta_core::error::{ParserError, Result};
 use karta_core::http;
 
@@ -10,30 +11,75 @@ use super::embed::{extract_context_json, extract_gql_data};
 use super::result;
 use super::shortcode::shortcode_to_pk;
 
+/// What the sources tried so far had to say.
+#[derive(Default)]
+struct Attempts {
+    /// Answers that lack a video, in case no source has it.
+    incomplete: Vec<ParseResult>,
+    error: Option<ParserError>,
+}
+
+impl Attempts {
+    /// Hand back a complete answer; keep anything else for [`Self::finish`].
+    fn check(&mut self, source: &str, answer: Result<ParseResult>) -> Option<ParseResult> {
+        match answer {
+            Ok(result) if result::is_complete(&result) => return Some(result),
+            Ok(result) => {
+                tracing::debug!("Instagram {source} left out media");
+                self.incomplete.push(result);
+            }
+            Err(e) => {
+                tracing::debug!("Instagram {source} failed: {e}");
+                // "Not found" only says that this source has no data. A
+                // rejected cookie or a timeout before it is the real reason.
+                if matches!(self.error, None | Some(ParserError::ContentNotFound(_))) {
+                    self.error = Some(e);
+                }
+            }
+        }
+        None
+    }
+
+    /// The answer with the most media, or the most telling error.
+    fn finish(self) -> Result<ParseResult> {
+        let best = self
+            .incomplete
+            .into_iter()
+            .rev()
+            .max_by_key(|result| result.contents.len());
+        best.ok_or_else(|| {
+            self.error.unwrap_or_else(|| {
+                ParserError::ContentNotFound("Instagram post not found".to_string())
+            })
+        })
+    }
+}
+
 impl InstagramParser {
     pub(super) async fn parse_post(&self, shortcode: &str) -> Result<ParseResult> {
         let url = format!("https://www.instagram.com/p/{}/", shortcode);
+        let mut attempts = Attempts::default();
 
         // Tier 1: REST API (most reliable with cookie)
         if self.cookie.is_some() {
-            match self.parse_via_api(shortcode, &url).await {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    tracing::debug!("Instagram REST API failed ({}), trying GraphQL", e);
-                }
+            let answer = deadline::stage(3, self.parse_via_api(shortcode, &url)).await;
+            if let Some(result) = attempts.check("REST API", answer) {
+                return Ok(result);
             }
         }
 
         // Tier 2: GraphQL (works with or without cookie)
-        match self.parse_via_graphql(shortcode, &url).await {
-            Ok(result) => return Ok(result),
-            Err(e) => {
-                tracing::debug!("Instagram GraphQL failed ({}), trying embed", e);
-            }
+        let answer = deadline::stage(2, self.parse_via_graphql(shortcode, &url)).await;
+        if let Some(result) = attempts.check("GraphQL", answer) {
+            return Ok(result);
         }
 
         // Tier 3: Embed page (unauthenticated fallback)
-        self.parse_via_embed(shortcode, &url).await
+        let answer = deadline::stage(1, self.parse_via_embed(shortcode, &url)).await;
+        match attempts.check("embed page", answer) {
+            Some(result) => Ok(result),
+            None => attempts.finish(),
+        }
     }
 
     async fn parse_via_embed(&self, shortcode: &str, canonical_url: &str) -> Result<ParseResult> {
@@ -45,9 +91,7 @@ impl InstagramParser {
             .headers(self.headers())
             .send()
             .await?;
-        http::check_status(&response)?;
-
-        let html = response.text().await?;
+        let html = http::checked_text(response).await?;
         self.parse_embed_html(&html, canonical_url)
     }
 
@@ -73,14 +117,7 @@ impl InstagramParser {
         })?;
 
         let url = format!("{}/media/{}/info/", super::API_BASE, pk);
-        let client = self.downloader.client();
-        let response = client.get(&url).headers(self.rest_headers()).send().await?;
-        self.update_www_claim(&response);
-        http::check_status(&response)?;
-
-        let data: ApiResponse = response.json().await.map_err(|e| {
-            ParserError::Parse(format!("Failed to parse Instagram API response: {}", e))
-        })?;
+        let data: ApiResponse = self.get_with_session(&url).await?;
 
         let item = data.items.first().ok_or_else(|| {
             ParserError::ContentNotFound("Instagram API returned no media items".to_string())
@@ -113,11 +150,7 @@ impl InstagramParser {
             .await?;
 
         self.update_www_claim(&response);
-        http::check_status(&response)?;
-
-        let data: GraphqlResponse = response.json().await.map_err(|e| {
-            ParserError::Parse(format!("Failed to parse Instagram GraphQL response: {}", e))
-        })?;
+        let data: GraphqlResponse = http::checked_json(response).await?;
 
         let media = data.data.and_then(|d| d.shortcode_media).ok_or_else(|| {
             ParserError::ContentNotFound("Post not found via GraphQL".to_string())

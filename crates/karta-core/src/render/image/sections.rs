@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::data::{Content, ParseResult};
 
 use super::constants::*;
-use super::text::wrap_text;
+use super::text::{ellipsize, wrap_text};
 use super::types::*;
 use super::utils::*;
 
@@ -86,11 +86,11 @@ fn calculate_sections_with(
     }
 
     // 5. Graphics sections (ordered text/image blocks)
-    for c in &result.contents {
-        if let Content::Graphics(g) = c {
-            sections.extend(calculate_graphics_sections(g, content_width, fonts));
-        }
-    }
+    sections.extend(calculate_graphics_sections(
+        &result.contents,
+        content_width,
+        fonts,
+    ));
 
     // 6. Standalone images also remain visible alongside video covers.
     {
@@ -138,66 +138,77 @@ fn calculate_sections_with(
     sections
 }
 
+/// Calculate the sections of all graphics contents, up to
+/// [`MAX_IMAGES_DISPLAY`] images in total.
 fn calculate_graphics_sections(
-    graphics: &crate::data::GraphicsContent,
+    contents: &[Content],
     content_width: u32,
     fonts: &FontSet,
 ) -> Vec<SectionData> {
-    if graphics.images.is_empty() {
-        return Vec::new();
-    }
+    // Only the first image of a block carries its text.
+    let images: Vec<_> = contents
+        .iter()
+        .filter_map(|content| match content {
+            Content::Graphics(graphics) => Some(graphics),
+            _ => None,
+        })
+        .flat_map(|graphics| {
+            graphics
+                .images
+                .iter()
+                .enumerate()
+                .map(move |(idx, image)| (image, (idx == 0).then_some(graphics)))
+        })
+        .filter_map(|(image, block)| {
+            let reference = image
+                .url
+                .clone()
+                .or_else(|| image.path.as_ref().map(|p| p.to_string_lossy().to_string()))?;
+            Some((reference, block))
+        })
+        .collect();
+    let hidden = images.len().saturating_sub(MAX_IMAGES_DISPLAY);
+    let shown = images.len() - hidden;
 
-    let mut sections = Vec::new();
+    images
+        .into_iter()
+        .take(shown)
+        .enumerate()
+        .map(|(idx, (reference, block))| {
+            let (image, is_placeholder) =
+                match load_graphics_image(std::path::Path::new(&reference), content_width) {
+                    Some(img) => (img, false),
+                    None => (RgbaImage::new(content_width, 200), true),
+                };
+            let text_lines = block
+                .and_then(|block| block.description.as_deref())
+                .map(|text| wrap_text(text, content_width, &fonts.text, MAX_TEXT_LINES))
+                .unwrap_or_default();
+            let alt_lines = block
+                .and_then(|block| block.alt_text.as_deref())
+                .map(|text| wrap_text(text, content_width, &fonts.extra, MAX_DETAIL_LINES))
+                .unwrap_or_default();
 
-    // Only the first image carries the alt text (if any) to reduce verbosity.
-    for (idx, img) in graphics.images.iter().enumerate() {
-        let Some(img_ref) = img
-            .url
-            .clone()
-            .or_else(|| img.path.as_ref().map(|p| p.to_string_lossy().to_string()))
-        else {
-            continue;
-        };
+            // Height excludes the trailing SECTION_SPACING; draw_graphics uses ctx.advance(0).
+            let mut height = image.height();
+            if !text_lines.is_empty() {
+                height += (text_lines.len() as u32) * fonts.text.line_height;
+                height += SECTION_SPACING;
+            }
+            if !alt_lines.is_empty() {
+                height += SECTION_SPACING + (alt_lines.len() as u32) * fonts.extra.line_height;
+            }
 
-        let (image, is_placeholder) =
-            match load_graphics_image(std::path::Path::new(&img_ref), content_width) {
-                Some(img) => (img, false),
-                None => (RgbaImage::new(content_width, 200), true),
-            };
-
-        let alt_text = if idx == 0 {
-            graphics.alt_text.clone()
-        } else {
-            None
-        };
-
-        let mut text_lines = Vec::new();
-        if idx == 0
-            && let Some(desc) = &graphics.description
-        {
-            text_lines = wrap_text(desc, content_width, &fonts.text);
-        }
-
-        // Height excludes the trailing SECTION_SPACING; draw_graphics uses ctx.advance(0).
-        let mut height = image.height();
-        if !text_lines.is_empty() {
-            height += (text_lines.len() as u32) * fonts.text.line_height;
-            height += SECTION_SPACING;
-        }
-        if alt_text.is_some() {
-            height += SECTION_SPACING + fonts.extra.line_height;
-        }
-
-        sections.push(SectionData::Graphics(GraphicsSectionData {
-            height,
-            text_lines,
-            image,
-            is_placeholder,
-            alt_text,
-        }));
-    }
-
-    sections
+            SectionData::Graphics(GraphicsSectionData {
+                height,
+                text_lines,
+                image,
+                is_placeholder,
+                alt_lines,
+                remaining_count: if idx + 1 == shown { hidden } else { 0 },
+            })
+        })
+        .collect()
 }
 
 /// Calculate header section
@@ -247,7 +258,7 @@ fn calculate_title_section(
         return None;
     }
 
-    let lines = wrap_text(title, content_width, &fonts.title);
+    let lines = wrap_text(title, content_width, &fonts.title, MAX_TITLE_LINES);
     if lines.is_empty() {
         return None;
     }
@@ -338,13 +349,13 @@ fn calculate_split_hero_section(
         .title
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(|t| wrap_text(t, info_width, title_font))
+        .map(|t| wrap_text(t, info_width, title_font, MAX_TITLE_LINES))
         .unwrap_or_default();
     let text_lines = result
         .text
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(|t| wrap_text(t, info_width, text_font))
+        .map(|t| wrap_text(t, info_width, text_font, MAX_TEXT_LINES))
         .unwrap_or_default();
 
     let title_h = title_lines.len() as u32 * title_font.line_height;
@@ -588,7 +599,7 @@ fn calculate_text_section(
         return None;
     }
 
-    let lines = wrap_text(text, content_width, &fonts.text);
+    let lines = wrap_text(text, content_width, &fonts.text, MAX_TEXT_LINES);
     if lines.is_empty() {
         return None;
     }
@@ -617,27 +628,202 @@ fn calculate_repost_section(
         return None;
     }
 
-    let inner_height: u32 = sections.iter().map(|s| s.height()).sum::<u32>()
-        + REPOST_SECTION_SPACING * (sections.len().saturating_sub(1) as u32);
-    let height = REPOST_PADDING_Y * 2 + REPOST_EYEBROW_HEIGHT + REPOST_EYEBROW_GAP + inner_height;
-
     Some(RepostSectionData {
-        height,
+        height: REPOST_CHROME_HEIGHT + stacked_height(&sections, REPOST_SECTION_SPACING),
         content_width: repost_width,
         sections,
     })
 }
 
+/// Height of a repost container around its sections
+const REPOST_CHROME_HEIGHT: u32 = REPOST_PADDING_Y * 2 + REPOST_EYEBROW_HEIGHT + REPOST_EYEBROW_GAP;
+
+fn stacked_height(sections: &[SectionData], spacing: u32) -> u32 {
+    let content_height: u32 = sections.iter().map(|s| s.height()).sum();
+    content_height + spacing * (sections.len().saturating_sub(1) as u32)
+}
+
 /// Calculate total card height from sections
 pub fn calculate_total_height(sections: &[SectionData]) -> u32 {
-    let content_height: u32 = sections.iter().map(|s| s.height()).sum();
-    let spacing = SECTION_SPACING * (sections.len().saturating_sub(1) as u32);
-    PADDING * 2 + content_height + spacing
+    PADDING * 2 + stacked_height(sections, SECTION_SPACING)
+}
+
+/// Shorten the end of a card that would be taller than `max_height` and mark
+/// the cut with "…".
+pub fn limit_height(
+    sections: &mut Vec<SectionData>,
+    content_width: u32,
+    max_height: u32,
+    resources: &RenderResources,
+) {
+    let available = max_height.saturating_sub(PADDING * 2);
+    limit_stack(
+        sections,
+        content_width,
+        available,
+        SECTION_SPACING,
+        &resources.fonts.text,
+        &resources.repost_fonts.text,
+    );
+}
+
+fn limit_stack(
+    sections: &mut Vec<SectionData>,
+    content_width: u32,
+    available: u32,
+    spacing: u32,
+    text_font: &FontInfo,
+    repost_font: &FontInfo,
+) {
+    if stacked_height(sections, spacing) <= available {
+        return;
+    }
+    let line_height = text_font.line_height;
+    // Leave room for a line with the mark after the last whole section.
+    let available = available.saturating_sub(spacing + line_height);
+    let mut used = 0;
+    let mut whole = 0;
+    for section in sections.iter() {
+        let height = section.height() + if whole > 0 { spacing } else { 0 };
+        if used + height > available {
+            break;
+        }
+        used += height;
+        whole += 1;
+    }
+    let room = available.saturating_sub(used + spacing);
+    let cut = sections.drain(whole..).next();
+    match cut {
+        Some(SectionData::Text(mut text)) if room >= line_height => {
+            text.lines.truncate((room / line_height) as usize);
+            if let Some(last) = text.lines.last_mut() {
+                *last = ellipsize(last, content_width, text_font);
+            }
+            text.height = text.lines.len() as u32 * line_height;
+            sections.push(SectionData::Text(text));
+        }
+        Some(SectionData::Repost(mut repost)) if room >= REPOST_CHROME_HEIGHT + 200 => {
+            limit_stack(
+                &mut repost.sections,
+                repost.content_width,
+                room - REPOST_CHROME_HEIGHT,
+                REPOST_SECTION_SPACING,
+                repost_font,
+                repost_font,
+            );
+            repost.height =
+                REPOST_CHROME_HEIGHT + stacked_height(&repost.sections, REPOST_SECTION_SPACING);
+            sections.push(SectionData::Repost(repost));
+        }
+        _ => sections.push(SectionData::Text(TextSectionData {
+            height: line_height,
+            lines: vec!["…".to_string()],
+        })),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resources() -> RenderResources {
+        use crate::render::image::font::Font;
+
+        let font = Font::new(
+            include_bytes!("../../../../../resources/fonts/HYSongYunLangHeiW-1.ttf").as_slice(),
+        )
+        .expect("embedded font");
+        let fonts = FontSet::new(font);
+        RenderResources {
+            repost_fonts: fonts.repost(),
+            fonts,
+            logos: Default::default(),
+        }
+    }
+
+    #[test]
+    fn graphics_share_one_image_limit() {
+        use crate::data::{GraphicsContent, ImageContent};
+
+        let blocks = |images: &[usize]| -> Vec<Content> {
+            images
+                .iter()
+                .map(|&count| {
+                    let mut block = GraphicsContent::new()
+                        .with_description("说明\n".repeat(500))
+                        .with_alt_text("图注\n".repeat(500));
+                    for _ in 0..count {
+                        block.add_image(ImageContent::new().with_url("missing.jpg"));
+                    }
+                    Content::Graphics(block)
+                })
+                .collect()
+        };
+        let resources = resources();
+        for (images, shown, hidden) in [
+            (vec![2, 1], 3, 0),
+            (vec![9], 9, 0),
+            (vec![4; 5], 9, 11),
+            (vec![1; 50], 9, 41),
+        ] {
+            let sections = calculate_graphics_sections(&blocks(&images), 704, &resources.fonts);
+            let remaining: Vec<usize> = sections
+                .iter()
+                .map(|section| match section {
+                    SectionData::Graphics(graphics) => {
+                        assert!(graphics.text_lines.len() <= MAX_TEXT_LINES);
+                        assert!(graphics.alt_lines.len() <= MAX_DETAIL_LINES);
+                        graphics.remaining_count
+                    }
+                    _ => panic!("graphics only"),
+                })
+                .collect();
+            assert_eq!(remaining.len(), shown, "{images:?}");
+            assert_eq!(remaining.last(), Some(&hidden), "{images:?}");
+            assert_eq!(remaining.iter().sum::<usize>(), hidden, "{images:?}");
+        }
+    }
+
+    #[test]
+    fn cards_beyond_the_height_limit_are_cut_with_a_mark() {
+        fn lines(section: &SectionData) -> &[String] {
+            match section {
+                SectionData::Text(text) => &text.lines,
+                SectionData::Repost(repost) => lines(repost.sections.last().unwrap()),
+                _ => &[],
+            }
+        }
+        let resources = resources();
+        let sections_of = |post: &ParseResult| calculate_sections(post, 704, &resources, false);
+        let essay = ParseResult::new(crate::constants::Platform::Weibo)
+            .with_title("标题")
+            .with_text("一行字\n".repeat(60));
+        let image = Content::Image(crate::data::ImageContent::new().with_url("missing.jpg"));
+
+        let alone = calculate_total_height(&sections_of(&essay));
+        let post = essay.clone().with_repost(essay.clone());
+        let full = calculate_total_height(&sections_of(&post));
+        let mut whole = sections_of(&post);
+        limit_height(&mut whole, 704, full, &resources);
+        assert_eq!(calculate_total_height(&whole), full, "nothing to cut");
+
+        for (case, post, max_height, count, last_line) in [
+            ("text", essay.clone(), 1_000, 2, "一行字…"),
+            ("repost", post, full - 500, 3, "一行字…"),
+            // An image cannot be shortened.
+            ("image", essay.with_content(image), alone + 120, 3, "…"),
+        ] {
+            let mut sections = sections_of(&post);
+            assert!(calculate_total_height(&sections) > max_height, "{case}");
+            limit_height(&mut sections, 704, max_height, &resources);
+            let height = calculate_total_height(&sections);
+            assert!(height <= max_height, "{case}: {height} > {max_height}");
+            assert!(height + 300 > max_height, "{case}: only {height}");
+            assert_eq!(sections.len(), count, "{case}");
+            let lines = lines(sections.last().unwrap());
+            assert_eq!(lines.last().unwrap(), last_line, "{case}");
+        }
+    }
 
     #[test]
     fn parallel_gallery_keeps_source_order() {

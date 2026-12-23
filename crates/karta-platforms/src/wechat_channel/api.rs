@@ -318,9 +318,8 @@ pub(super) async fn parse_share_url(
         .json(&payload)
         .send()
         .await?;
-    http::check_status(&response)?;
 
-    validate_parse_response(response.json().await?)
+    validate_parse_response(http::checked_json(response).await?)
 }
 
 /// Step 2: exchange the feed-preview credentials for the feed detail.
@@ -342,7 +341,6 @@ pub(super) async fn get_feed_info(
         .json(&payload)
         .send()
         .await?;
-    http::check_status(&response)?;
 
-    Ok(response.json().await?)
+    http::checked_json(response).await
 }

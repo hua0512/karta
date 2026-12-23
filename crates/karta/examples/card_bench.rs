@@ -149,7 +149,7 @@ async fn main() -> anyhow::Result<()> {
         bail!("Unknown benchmark mode");
     }
     std::fs::create_dir_all(output_path)?;
-    let mut config = Config::load(&data_path);
+    let mut config = Config::load(&data_path)?;
     config.download_media = true;
     config.append_url = false;
     config.emoji_enabled = false;

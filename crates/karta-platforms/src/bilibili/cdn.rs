@@ -27,7 +27,7 @@ static MIRROR_ALI_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
 
 /// Regional P2P nodes such as `cn-jsnt-ct-01-07.bilivideo.com`.
 static CN_NODE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"^cn(?:-[a-z]+){2}(?:-\d{2}){2}\.bilivideo\.com$")
+    regex::Regex::new(r"^cn(?:-[a-z]+){2}(?:-[0-9]{2}){2}\.bilivideo\.com$")
         .expect("valid cn node regex")
 });
 

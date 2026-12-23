@@ -2,6 +2,7 @@
 //! a fake emoji CDN (`emoji_cdn_url`) and media from a fake CDN.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use image::RgbaImage;
 use karta_core::data::{Author, Content, GraphicsContent, ImageContent, VideoContent};
@@ -73,6 +74,70 @@ async fn append_url_is_a_separate_clickable_message() {
     assert_eq!(url.text.as_deref(), Some("https://example.com/post"));
 }
 
+/// Two posts without a URL, title or timestamp used to share one file.
+#[tokio::test]
+async fn every_card_has_its_own_file() {
+    let app = image_app(json!({ "emoji_enabled": false, "download_media": false }));
+    let fake = FakeUpstream::start().await;
+    let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
+    let post = |text: &str| ParseResult::new(Platform::Weibo).with_text(text);
+    let (first, second) = (post("第一条"), post("第二条"));
+
+    let (a, b, again) = tokio::join!(
+        engine.render(&first),
+        engine.render(&second),
+        engine.render(&first)
+    );
+
+    let [a, b, again] = [a, b, again].map(|outputs| output_files(&outputs.unwrap())[0].clone());
+    assert_ne!(a, b);
+    assert_eq!(a, again, "the same card is stored once");
+    assert_eq!(app.cache_entries().len(), 2, "{:?}", app.cache_entries());
+}
+
+#[tokio::test]
+async fn long_posts_give_cards_of_limited_height() {
+    use karta_core::render::{RenderOptions, image::ImageRenderer};
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = RenderOptions {
+        emoji_enabled: false,
+        ..Default::default()
+    };
+    let renderer = ImageRenderer::new(dir.path().to_path_buf(), options);
+    let page = dir.path().join("page.png");
+    // The tallest a page gets on a card.
+    RgbaImage::from_pixel(200, 800, image::Rgba(RED))
+        .save(&page)
+        .unwrap();
+    let pages = |count: usize| {
+        let mut post = ParseResult::new(Platform::Hongguo);
+        for _ in 0..count {
+            let mut graphics = GraphicsContent::new().with_description("一\n".repeat(200));
+            graphics.add_image(ImageContent::new().with_path(page.clone()));
+            post.add_content(Content::Graphics(graphics));
+        }
+        post
+    };
+    let lines = |count: usize| "a\n".repeat(count);
+
+    let height = async |post: &ParseResult| {
+        let card = renderer.render_card_image(post).await.unwrap();
+        assert_eq!(card.width(), 800);
+        card.height()
+    };
+    let text = ParseResult::new(Platform::Weibo).with_text(lines(2_000));
+    assert!((3_000..8_000).contains(&height(&text).await));
+    // Everything at its own limit, and more than that together.
+    let all = pages(50)
+        .with_title(lines(2_000))
+        .with_text(lines(2_000))
+        .with_repost(text.clone());
+    assert!((8_000..=16_000).contains(&height(&all).await));
+    let repost = pages(9).with_repost(text);
+    assert!(height(&repost).await <= 16_000);
+}
+
 fn png(color: [u8; 4]) -> Vec<u8> {
     let mut bytes = Vec::new();
     RgbaImage::from_pixel(72, 72, image::Rgba(color))
@@ -96,6 +161,17 @@ fn image_app(extra: serde_json::Value) -> TempApp {
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     TempApp::new(overrides)
+}
+
+/// Render `result` and take the failure notice off the end of the reply.
+async fn render_with_notice(
+    engine: &karta_core::ParserEngine,
+    result: &ParseResult,
+) -> (Vec<RenderOutput>, String) {
+    let mut outputs = engine.render(result).await.unwrap();
+    let notice = outputs.pop().expect("a notice").messages()[0].clone();
+    assert!(notice.segments[0].is_failure_notice, "{notice:?}");
+    (outputs, notice.plain_text())
 }
 
 /// The file behind each output, in order; every output must be a single
@@ -212,7 +288,7 @@ async fn card_is_followed_by_downloaded_images_in_content_order() {
         .with_content(Content::Video(
             VideoContent::new().with_cover(format!("https://{cdn}/cover-only.jpg")),
         ))
-        // Unreachable streams: same, no duplicate cover after the card.
+        // Unreachable streams: a notice, but no duplicate cover after the card.
         .with_content(Content::Video(
             VideoContent::new()
                 .with_streams("http://127.0.0.1:1/v.m4s", "http://127.0.0.1:1/a.m4s")
@@ -223,7 +299,9 @@ async fn card_is_followed_by_downloaded_images_in_content_order() {
         ));
     let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
 
-    let files = output_files(&engine.render(&result).await.unwrap());
+    let (outputs, notice) = render_with_notice(&engine, &result).await;
+    assert_eq!(notice, "视频下载失败，已跳过发送。");
+    let files = output_files(&outputs);
 
     assert_eq!(files.len(), 3, "{files:?}");
     assert_card(&files[0], app.data_path());
@@ -240,7 +318,7 @@ async fn card_is_followed_by_downloaded_images_in_content_order() {
 }
 
 #[tokio::test]
-async fn dead_video_leaves_only_the_card() {
+async fn dead_video_leaves_the_card_and_a_notice() {
     let fake = FakeUpstream::start().await;
     let cover = fake
         .route("i0.hdslb.com", "GET", "/cover.jpg")
@@ -258,7 +336,9 @@ async fn dead_video_leaves_only_the_card() {
         ));
     let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
 
-    let files = output_files(&engine.render(&result).await.unwrap());
+    let (outputs, notice) = render_with_notice(&engine, &result).await;
+    assert_eq!(notice, "视频下载失败，已跳过发送。");
+    let files = output_files(&outputs);
 
     // The card shows the cover; it is not sent again.
     assert_eq!(files.len(), 1, "{files:?}");
@@ -334,7 +414,7 @@ async fn failed_image_downloads_are_not_forwarded_as_remote_urls() {
     }));
     let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
 
-    // 1. Single dead image (e.g. unreachable live cover): only the card is emitted;
+    // 1. Single dead image (e.g. unreachable live cover): the card and a notice;
     // no bundle with a dead remote image URL is handed to OneBot.
     let live = ParseResult::new(Platform::Douyin)
         .with_title("测试直播间")
@@ -342,7 +422,8 @@ async fn failed_image_downloads_are_not_forwarded_as_remote_urls() {
         .with_content(Content::Image(
             ImageContent::new().with_url("http://127.0.0.1:1/dead-cover.jpg"),
         ));
-    let live_outputs = engine.render(&live).await.unwrap();
+    let (live_outputs, notice) = render_with_notice(&engine, &live).await;
+    assert_eq!(notice, "1 张图片下载失败。");
     let live_files = output_files(&live_outputs);
     assert_eq!(live_files.len(), 1, "{live_outputs:?}");
     assert_card(&live_files[0], app.data_path());
@@ -357,7 +438,8 @@ async fn failed_image_downloads_are_not_forwarded_as_remote_urls() {
         .with_content(Content::Image(
             ImageContent::new().with_url("https://p11.douyinpic.com/ok.png"),
         ));
-    let gallery_outputs = engine.render(&gallery).await.unwrap();
+    let (gallery_outputs, notice) = render_with_notice(&engine, &gallery).await;
+    assert_eq!(notice, "1 张图片下载失败。");
     assert_eq!(gallery_outputs.len(), 2, "{gallery_outputs:?}");
     let RenderOutput::Bundle(items) = &gallery_outputs[1] else {
         panic!("expected a forward bundle: {gallery_outputs:?}");
@@ -749,6 +831,110 @@ async fn non_image_response_is_not_persisted() {
     assert!(files_under(dir.path()).is_empty());
     assert_eq!(origin.requests().len(), 1);
     origin.assert_no_unmatched();
+}
+
+/// An emoji source with the default CDNs, which `fake` impersonates.
+#[cfg(feature = "emoji")]
+fn default_emoji_source(
+    fake: &FakeUpstream,
+    dir: &Path,
+    timeout: Duration,
+) -> karta_core::render::image::emoji::EmojiSource {
+    use karta_core::render::image::emoji::{EmojiConfig, EmojiSource};
+    let client = fake
+        .intercept(wreq::Client::builder())
+        .timeout(timeout)
+        .build()
+        .unwrap();
+    EmojiSource::with_client(EmojiConfig::with_cache_dir(dir.to_path_buf()), client)
+}
+
+#[cfg(feature = "emoji")]
+#[tokio::test]
+async fn hanging_cdns_cost_one_timeout_and_not_one_per_emoji() {
+    use karta_core::render::{RenderOptions, image::ImageRenderer};
+
+    let fake = FakeUpstream::start().await;
+    let cdns = ["cdn.jsdelivr.net", "raw.githubusercontent.com"]
+        .map(|host| fake.route_prefix(host, "GET", "/").reply(Reply::hang()));
+    let dir = tempfile::tempdir().unwrap();
+    let renderer = ImageRenderer::with_emoji_source(
+        dir.path().to_path_buf(),
+        RenderOptions::default(),
+        default_emoji_source(&fake, dir.path(), Duration::from_millis(400)),
+    );
+
+    let post = |text: &str| ParseResult::new(Platform::Weibo).with_text(text);
+    let faces = post("😀😁😂😃😄😅😆😇😈😉😊😋");
+    renderer.render_card_image(&faces).await.unwrap();
+    let hits = cdns.each_ref().map(|cdn| cdn.hits());
+    assert!(
+        hits.iter().all(|hits| (1..=4).contains(hits)),
+        "only the emoji fetched in parallel may find out: {hits:?}"
+    );
+
+    renderer.render_card_image(&post("🌍🎉👍🔥")).await.unwrap();
+    assert_eq!(cdns.each_ref().map(|cdn| cdn.hits()), hits, "next card");
+    fake.assert_no_unmatched();
+}
+
+#[cfg(feature = "emoji")]
+#[tokio::test]
+async fn waiting_for_emoji_leaves_time_to_draw_the_card() {
+    use karta_core::render::{RenderOptions, image::ImageRenderer};
+
+    let fake = FakeUpstream::start().await;
+    fake.route_prefix("cdn.jsdelivr.net", "GET", "/")
+        .reply(Reply::hang());
+    let second = fake
+        .route_prefix("raw.githubusercontent.com", "GET", "/")
+        .reply(Reply::hang());
+    let dir = tempfile::tempdir().unwrap();
+    let renderer = ImageRenderer::with_emoji_source(
+        dir.path().to_path_buf(),
+        RenderOptions::default(),
+        default_emoji_source(&fake, dir.path(), Duration::from_secs(2)),
+    );
+    let post = ParseResult::new(Platform::Weibo).with_text("😀");
+    let card = karta_core::deadline::scope(Some(Duration::from_secs(3)), async {
+        Ok(renderer.render_card_image(&post).await?)
+    });
+    card.await.expect("a card without the emoji");
+    // The card stopped waiting before the first CDN timed out, the fetch did not.
+    fake.wait_for_hits(&second, 1, Duration::from_secs(10))
+        .await;
+}
+
+#[cfg(feature = "emoji")]
+#[tokio::test]
+async fn second_cdn_replaces_one_that_is_down_or_lacks_an_emoji() {
+    let fake = FakeUpstream::start().await;
+    let first = fake
+        .route_prefix("cdn.jsdelivr.net", "GET", "/")
+        .reply(Reply::status(404))
+        .reply(Reply::status(404))
+        .reply(Reply::status(503));
+    let second = fake
+        .route_prefix("raw.githubusercontent.com", "GET", "/")
+        .reply(Reply::ok().body(png(RED)))
+        .reply(Reply::status(404))
+        .reply(Reply::ok().body(png(RED)));
+    let dir = tempfile::tempdir().unwrap();
+    let source = default_emoji_source(&fake, dir.path(), Duration::from_secs(10));
+
+    assert!(source.get_emoji_image("😀").await.is_some());
+    // An emoji that no CDN has is not asked for again.
+    assert!(source.get_emoji_image("😁").await.is_none());
+    assert!(source.get_emoji_image("😁").await.is_none());
+    assert_eq!((first.hits(), second.hits()), (2, 2));
+
+    // One that is in the second CDN only is still found without the caches.
+    source.clear_all_cache().await.unwrap();
+    assert!(source.get_emoji_image("😀").await.is_some());
+    assert_eq!((first.hits(), second.hits()), (3, 3));
+    // The first CDN is down now, the second is still used.
+    assert!(source.get_emoji_image("😂").await.is_some());
+    assert_eq!((first.hits(), second.hits()), (3, 4));
 }
 
 #[cfg(feature = "emoji")]

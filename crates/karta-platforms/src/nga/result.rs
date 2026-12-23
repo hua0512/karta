@@ -4,14 +4,17 @@ use scraper::{Html, Selector};
 
 use karta_core::Platform;
 use karta_core::data::{Author, Content, ImageContent, ParseResult};
+use karta_core::error::{ParserError, Result};
 use karta_core::extract;
 use karta_core::html;
+
+use crate::gallery::limit_images;
 
 /// Marker preceding the embedded user-info JSON: `commonui.userInfo.setAll( {...} )`.
 const USER_INFO_MARKER: &str = "commonui.userInfo.setAll";
 
 static UID_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"[?&]uid=(\d+)").expect("valid nga uid regex"));
+    LazyLock::new(|| regex::Regex::new(r"[?&]uid=([0-9]+)").expect("valid nga uid regex"));
 static IMG_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\[img\](.*?)\[/img\]").expect("valid nga img tag regex"));
 
@@ -25,13 +28,29 @@ static CONTENT_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("#postcontent0").expect("valid NGA content selector"));
 
 /// Build a [`ParseResult`] from a fetched thread page.
-pub(super) fn build_thread_result(page: &str, url: String) -> ParseResult {
+///
+/// NGA also answers with a normal page when a thread is deleted, locked or
+/// needs a login. Such a page has no first post and is an error.
+pub(super) fn build_thread_result(page: &str, url: String) -> Result<ParseResult> {
     let document = Html::parse_document(page);
 
-    let mut result = ParseResult::new(Platform::Nga).with_url(url);
+    let title = extract_title(&document);
+    let (text, contents) = extract_contents(&document);
+    if title.is_none() && text.is_none() && contents.is_empty() {
+        return Err(ParserError::ContentNotFound(
+            "NGA page has no readable post".to_string(),
+        ));
+    }
 
-    if let Some(title) = extract_title(&document) {
+    let mut result = ParseResult::new(Platform::Nga)
+        .with_url(url)
+        .with_contents(contents);
+
+    if let Some(title) = title {
         result = result.with_title(title);
+    }
+    if let Some(text) = text {
+        result = result.with_text(text);
     }
 
     if let Some(author) = extract_author(&document, page) {
@@ -42,11 +61,8 @@ pub(super) fn build_thread_result(page: &str, url: String) -> ParseResult {
         result = result.with_timestamp(timestamp);
     }
 
-    let (text, contents) = extract_contents(&document);
-    if let Some(text) = text {
-        result = result.with_text(text);
-    }
-    result.with_contents(contents)
+    limit_images(&mut result);
+    Ok(result)
 }
 
 fn extract_title(document: &Html) -> Option<String> {
@@ -54,6 +70,7 @@ fn extract_title(document: &Html) -> Option<String> {
         .select(&TITLE_SELECTOR)
         .next()
         .map(|el| el.text().collect::<String>().trim().to_string())
+        .filter(|title| !title.is_empty())
 }
 
 /// Resolve the floor-0 author: uid from the `#postauthor0` link, username from
@@ -101,13 +118,16 @@ fn extract_contents(document: &Html) -> (Option<String>, Vec<Content>) {
                 format!("https://img.nga.178.com/attachments/{path}")
             } else if url.starts_with('/') {
                 format!("https://img.nga.178.com/attachments{url}")
-            } else {
+            } else if url.starts_with("http://") || url.starts_with("https://") {
                 url.to_string()
+            } else {
+                return None;
             };
             Some(Content::Image(ImageContent::new().with_url(full_url)))
         })
         .collect();
 
     // Clean BBCode from text
-    (Some(html::clean_bbcode(&raw_text, 500)), contents)
+    let text = Some(html::clean_bbcode(&raw_text, 500)).filter(|text| !text.is_empty());
+    (text, contents)
 }

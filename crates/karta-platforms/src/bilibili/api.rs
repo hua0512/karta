@@ -1,26 +1,46 @@
 //! Bilibili API response DTOs.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
+use karta_core::error::ParserError;
 use serde::Deserialize;
-use serde::de::Error as _;
+use serde::de::{DeserializeOwned, Error as _};
 use serde_json::Value;
 
 /// Bilibili API response wrapper.
 #[derive(Debug, Deserialize)]
-pub(super) struct ApiResponse<T> {
-    pub(super) code: i64,
-    pub(super) message: Option<String>,
-    pub(super) data: Option<T>,
+pub(super) struct ApiResponse {
+    code: i64,
+    message: Option<String>,
+    /// PGC endpoints call it `result`.
+    #[serde(alias = "result")]
+    data: Option<Value>,
+}
+
+impl ApiResponse {
+    /// The payload, or the error the API reports instead. `what` names the
+    /// payload in the error for a success without one.
+    ///
+    /// The payload is only read on success: failures fill it with
+    /// placeholders of another type (`"data": []`).
+    pub(super) fn into_data<T: DeserializeOwned>(self, what: &str) -> Result<T, ParserError> {
+        if self.code != 0 {
+            return Err(ParserError::Api {
+                code: self.code,
+                message: self.message.unwrap_or_default(),
+            });
+        }
+        let data = self
+            .data
+            .ok_or_else(|| ParserError::ContentNotFound(format!("{what} not found")))?;
+        Ok(serde_json::from_value(data)?)
+    }
 }
 
 /// Video info from API.
 #[derive(Debug, Deserialize)]
 pub struct VideoInfo {
     pub bvid: String,
-    pub aid: i64,
     pub title: String,
     pub desc: Option<String>,
     #[serde(rename = "pic")]
@@ -200,29 +220,49 @@ pub struct DynamicDetail {
     pub item: DynamicItem,
 }
 
+/// One dynamic.
+///
+/// The original of a repost can be deleted. What is left has a null id, no
+/// author, and a [`DynamicMajor::none`] saying so.
 #[derive(Debug, Deserialize)]
 pub struct DynamicItem {
     #[serde(rename = "id_str")]
-    pub id: String,
+    pub id: Option<String>,
+    #[serde(default)]
     pub modules: DynamicModules,
     #[serde(rename = "type")]
     pub dynamic_type: String,
     pub orig: Option<Box<DynamicItem>>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct DynamicModules {
-    pub module_author: ModuleAuthor,
-    pub module_dynamic: ModuleDynamic,
+impl DynamicItem {
+    pub fn major(&self) -> Option<&DynamicMajor> {
+        self.modules.module_dynamic.as_ref()?.major.as_ref()
+    }
+
+    /// The text the poster wrote, if any.
+    pub fn text(&self) -> Option<&str> {
+        let desc = self.modules.module_dynamic.as_ref()?.desc.as_ref()?;
+        Some(desc.text.as_str()).filter(|text| !text.is_empty())
+    }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DynamicModules {
+    pub module_author: Option<ModuleAuthor>,
+    pub module_dynamic: Option<ModuleDynamic>,
+}
+
+/// Author of a dynamic or an opus.
 #[derive(Debug, Deserialize)]
 pub struct ModuleAuthor {
     pub name: String,
-    pub mid: i64,
+    #[serde(default)]
     pub face: String,
-    #[serde(rename = "pub_ts", deserialize_with = "deserialize_i64_or_string")]
-    pub pub_ts: i64,
+    #[serde(default)]
+    pub mid: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_i64_or_string")]
+    pub pub_ts: Option<i64>,
 }
 
 /// An `i64` that Bilibili's API may serialize as either a JSON number or a
@@ -235,23 +275,9 @@ enum I64OrString {
 }
 
 /// Deserialize an `i64` that Bilibili's API may serialize as either a JSON
-/// number or a numeric string.
-///
-/// Bilibili already flipped `pub_ts` to a string on the opus detail endpoint;
-/// tolerate the same flip on the dynamic detail endpoint instead of failing
-/// every dynamic/opus parse at deserialization.
-fn deserialize_i64_or_string<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match I64OrString::deserialize(deserializer)? {
-        I64OrString::Int(value) => Ok(value),
-        I64OrString::Str(value) => value.parse::<i64>().map_err(serde::de::Error::custom),
-    }
-}
-
-/// Same as [`deserialize_i64_or_string`], but tolerant of a missing or
-/// unparseable value: an opus without a timestamp is still worth rendering.
+/// number or a numeric string: `pub_ts` is one or the other depending on the
+/// endpoint. A post without a readable timestamp is still worth rendering, so
+/// anything else is `None`.
 fn deserialize_opt_i64_or_string<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -282,6 +308,15 @@ pub struct DynamicMajor {
     pub draw: Option<DynamicDraw>,
     #[serde(default)]
     pub opus: Option<DynamicOpus>,
+    #[serde(default)]
+    pub none: Option<DynamicNone>,
+}
+
+/// Stands in for content that is gone, e.g. a deleted original.
+#[derive(Debug, Deserialize)]
+pub struct DynamicNone {
+    /// Why, in words meant for the reader.
+    pub tips: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,7 +334,6 @@ pub struct DynamicArchive {
     pub bvid: String,
     pub title: String,
     pub cover: String,
-    pub desc: String,
     pub duration_text: String,
 }
 
@@ -343,20 +377,9 @@ pub struct OpusBasic {
 pub struct OpusModule {
     pub module_type: String,
     #[serde(default)]
-    pub module_author: Option<OpusAuthor>,
+    pub module_author: Option<ModuleAuthor>,
     #[serde(default)]
     pub module_content: Option<OpusContent>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct OpusAuthor {
-    pub name: String,
-    #[serde(default)]
-    pub face: String,
-    #[serde(default)]
-    pub mid: i64,
-    #[serde(default, deserialize_with = "deserialize_opt_i64_or_string")]
-    pub pub_ts: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -369,6 +392,9 @@ pub struct OpusContent {
 pub struct OpusParagraph {
     #[serde(default)]
     pub text: Option<OpusText>,
+    /// A section title, which carries its words here instead of in `text`.
+    #[serde(default)]
+    pub heading: Option<OpusText>,
     #[serde(default)]
     pub pic: Option<OpusPic>,
 }
@@ -381,10 +407,17 @@ pub struct OpusText {
 
 #[derive(Debug, Deserialize)]
 pub struct OpusTextNode {
-    #[serde(rename = "type", default)]
-    pub node_type: Option<String>,
     #[serde(default)]
     pub word: Option<OpusWord>,
+    /// Emoji, mentions, topics and links. `word` is null for them.
+    #[serde(default)]
+    pub rich: Option<OpusRich>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpusRich {
+    #[serde(default)]
+    pub text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -419,7 +452,6 @@ pub struct LiveRoomInfo {
     pub live_status: i32,
     pub user_cover: String,
     pub keyframe: String,
-    pub uid: i64,
     pub area_name: Option<String>,
     pub parent_area_name: Option<String>,
     pub tags: Option<String>,
@@ -450,34 +482,8 @@ pub struct AnchorBaseInfo {
     pub face: String,
 }
 
-/// Article info from API.
-#[derive(Debug, Deserialize)]
-pub struct ArticleInfo {
-    #[serde(rename = "type")]
-    pub article_type: Option<String>,
-    pub meta: Option<ArticleMeta>,
-    pub children: Option<Vec<serde_json::Value>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ArticleMeta {
-    pub id: i64,
-    pub title: String,
-    pub summary: String,
-    pub publish_time: i64,
-    pub author: ArticleAuthor,
-    pub stats: ArticleStats,
-    pub words: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ArticleAuthor {
-    pub mid: i64,
-    pub name: String,
-    pub face: String,
-}
-
-#[derive(Debug, Deserialize)]
+/// Article counters, read from the untyped article payload.
+#[derive(Debug)]
 pub struct ArticleStats {
     pub view: i64,
     pub favorite: i64,
@@ -497,7 +503,6 @@ pub struct FavoritesInfo {
 #[derive(Debug, Deserialize)]
 pub struct FavInfo {
     pub title: String,
-    pub cover: String,
     pub upper: FavUpper,
     pub ctime: i64,
     pub media_count: i64,
@@ -520,21 +525,10 @@ pub struct FavMedia {
     pub id: i64,
 }
 
-/// Bangumi API response wrapper.
-///
-/// PGC endpoints use `result` instead of `data`.
-#[derive(Debug, Deserialize)]
-pub struct BangumiResponse<T> {
-    pub code: i64,
-    pub message: Option<String>,
-    pub result: Option<T>,
-}
-
 /// Bangumi season info.
 #[derive(Debug, Deserialize)]
 pub struct BangumiSeason {
     pub title: String,
-    pub cover: String,
     pub evaluate: Option<String>,
     pub episodes: Option<Vec<BangumiEpisode>>,
     pub section: Option<Vec<BangumiSection>>,
@@ -552,7 +546,6 @@ pub struct BangumiEpisode {
     pub id: i64,
     #[serde(default)]
     pub ep_id: Option<i64>,
-    pub bvid: String,
     pub cid: i64,
     /// Episode title, sometimes called `long_title`.
     #[serde(default)]

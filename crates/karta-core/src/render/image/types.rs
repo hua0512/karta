@@ -75,18 +75,16 @@ impl FontInfo {
         if Self::is_cjk(c) {
             return self.cjk_width;
         }
+        // Joiners only affect the letters next to them.
+        if matches!(c, '\u{200C}' | '\u{200D}') {
+            return 0;
+        }
 
         if let Some(width) = self.width_cache.lock().get(&c) {
             return *width;
         }
 
-        let advance = self.font.advance(c, self.size);
-        let width = if advance > 0.0 {
-            advance.ceil() as u32
-        } else {
-            // Glyph missing from the font: keep the old approximation.
-            (self.size * 0.6) as u32
-        };
+        let width = self.font.advance(c, self.size).ceil() as u32;
         self.width_cache.lock().insert(c, width);
         width
     }
@@ -99,13 +97,8 @@ impl FontInfo {
         for segment in segment_text(text) {
             match segment {
                 TextSegment::Text(part) => {
-                    for c in part.chars() {
-                        match c {
-                            '\t' => width += self.get_char_width(' '),
-                            '\u{FE0F}' => {}
-                            _ => width += self.get_char_width(c),
-                        }
-                    }
+                    let drawn = part.chars().filter_map(super::text::printable);
+                    width += drawn.map(|c| self.get_char_width(c)).sum::<u32>();
                 }
                 TextSegment::Emoji { .. } => {
                     width += self.size as u32;
@@ -323,8 +316,10 @@ pub struct GraphicsSectionData {
     pub image: RgbaImage,
     /// Whether this image is an unloaded placeholder
     pub is_placeholder: bool,
-    /// Alt text for image
-    pub alt_text: Option<String>,
+    /// Wrapped alt text for image
+    pub alt_lines: Vec<String>,
+    /// Number of further images that are not shown
+    pub remaining_count: usize,
 }
 
 /// Repost section data (natively laid out nested sections)

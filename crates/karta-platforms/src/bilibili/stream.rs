@@ -3,6 +3,7 @@
 use karta_core::Platform;
 use karta_core::config::{BiliCdnMode, BiliVideoCodec, BiliVideoQuality};
 use karta_core::data::VideoContent;
+use karta_core::error::{ParserError, Result};
 use karta_core::http;
 use wreq::header::{HeaderMap, HeaderValue, RANGE};
 
@@ -59,13 +60,18 @@ impl<'a> StreamOptions<'a> {
 }
 
 /// Build a [`VideoContent`] from Bilibili stream information.
+///
+/// Information without any stream is an error: risk control answers with a
+/// successful response that only holds a `v_voucher`.
 pub(super) fn build_video_content_from_stream(
     stream: &StreamInfo,
     cover: &str,
     duration: Option<u64>,
     options: StreamOptions<'_>,
-) -> VideoContent {
-    let mut content = VideoContent::new().with_cover(cover);
+) -> Result<VideoContent> {
+    let mut content = VideoContent::new()
+        .with_cover(cover)
+        .with_download_headers(stream_download_header_pairs());
     if let Some(duration) = duration {
         content = content.with_duration(duration);
     }
@@ -103,19 +109,19 @@ pub(super) fn build_video_content_from_stream(
                 );
                 content = content.with_quality(label);
             }
-            content = content.with_download_headers(stream_download_header_pairs());
+            return Ok(content);
         }
-    } else if let Some(durl) = &stream.durl
-        && let Some(first) = durl.first()
-    {
-        let urls = ordered_cdn_urls(&first.url, &first.backup_url, options.cdn_mode);
-        content = content
-            .with_url_candidates(urls)
-            .with_size(first.size as u64)
-            .with_download_headers(stream_download_header_pairs());
     }
 
-    content
+    let first = stream
+        .durl
+        .as_ref()
+        .and_then(|durl| durl.first())
+        .ok_or_else(|| ParserError::ContentNotFound("No playable stream".to_string()))?;
+    let urls = ordered_cdn_urls(&first.url, &first.backup_url, options.cdn_mode);
+    Ok(content
+        .with_url_candidates(urls)
+        .with_size(first.size as u64))
 }
 
 /// Pick the video stream to download, honoring the size budget when one is set.

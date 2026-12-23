@@ -5,6 +5,7 @@ use wreq::header::HeaderMap;
 use karta_core::Platform;
 use karta_core::constants::DEFAULT_USER_AGENT;
 use karta_core::data::{Author, ParseResult};
+use karta_core::deadline;
 use karta_core::download::SharedDownloader;
 use karta_core::error::{ParserError, Result};
 use karta_core::html;
@@ -57,7 +58,7 @@ pub struct V2exParser {
 impl V2exParser {
     pub fn new(downloader: SharedDownloader) -> Self {
         let patterns = patterns![
-            "v2ex_topic" => r"(?:https?://)?(?:www\.)?v2ex\.com/t/(\d+)(?:[?#][A-Za-z0-9\d._?%&+\-=/#]*)?",
+            "v2ex_topic" => r"(?:https?://)?(?:www\.)?v2ex\.com/t/([0-9]+)(?:[?#][A-Za-z0-9._?%&+\-=/#]*)?",
         ];
 
         Self {
@@ -74,13 +75,12 @@ impl V2exParser {
         let client = self.downloader.client();
         let topic_url = format!("{}?id={}", API_TOPIC_SHOW, topic_id);
 
-        let topics: Vec<Topic> = client
+        let response = client
             .get(&topic_url)
             .headers(self.get_headers())
             .send()
-            .await?
-            .json()
             .await?;
+        let topics: Vec<Topic> = http::checked_json(response).await?;
 
         let topic = topics.into_iter().next().ok_or_else(|| {
             ParserError::ContentNotFound(format!("V2EX topic {topic_id} not found"))
@@ -130,7 +130,12 @@ impl V2exParser {
             .map(clean_v2ex_text)
             .filter(|s| !s.is_empty());
 
-        let replies = self.fetch_replies(topic_id).await.unwrap_or_default();
+        let replies = deadline::stage(2, self.fetch_replies(topic_id))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(topic_id, error = %e, "V2EX replies fetch failed; leaving them out");
+                Vec::new()
+            });
         let reply_preview = format_reply_preview(&replies);
 
         let text = match (body, reply_preview) {
@@ -151,15 +156,12 @@ impl V2exParser {
         let client = self.downloader.client();
         let replies_url = format!("{}?topic_id={}", API_REPLIES_SHOW, topic_id);
 
-        let replies = client
+        let response = client
             .get(&replies_url)
             .headers(self.get_headers())
             .send()
-            .await?
-            .json()
             .await?;
-
-        Ok(replies)
+        http::checked_json(response).await
     }
 }
 

@@ -174,12 +174,17 @@ async fn handle_status(
                     ""
                 }
             }
-            Platform::YouTube if config.ytb_cookie.is_some() => " (cookie: configured)",
+            // `ytb_cookie` only goes to oEmbed, which works without it.
+            Platform::YouTube if config.ytdlp_cookies_file.is_some() => " (cookie: configured)",
             Platform::Xiaohongshu if config.xhs_cookie.is_some() => " (cookie: configured)",
-            Platform::Twitter if config.twitter_cookie.is_some() => " (cookie: configured)",
-            Platform::Weibo if config.weibo_cookie.is_some() => " (cookie: configured)",
+            Platform::Twitter if config.twitter_cookie.is_some() => " (cookie: not used)",
+            Platform::Weibo if config.weibo_cookie.is_some() => " (cookie: not used)",
             Platform::Xiaoheihe if config.xhh_cookie.is_some() => " (cookie: configured)",
             Platform::Douyin if config.douyin_cookie.is_some() => " (cookie: configured)",
+            Platform::Instagram if config.instagram_cookie.is_some() => " (cookie: configured)",
+            Platform::WechatChannel if config.wechat_channel_cookie.is_some() => {
+                " (cookie: configured)"
+            }
             _ => "",
         };
 

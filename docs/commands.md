@@ -8,13 +8,13 @@ All runtime changes are persisted to `data/karta/state.json` and survive restart
 
 | Command | Description |
 |---|---|
-| `/status` | Show render mode, all 16 platforms' global status (plus cookie state for the 7 primary cookie-configured platforms), tool status, access control, and runtime counts |
+| `/status` | Show render mode, all 16 platforms' global status (plus cookie state), tool status, access control, and runtime counts |
 | `/login bilibili` | Start Bilibili QR-code login (alias: `/login bili`). Sends a QR image and polls for up to 120 s |
 | `/ban <uid>` | Globally ban a user by numeric QQ ID |
 | `/unban <uid>` | Remove a global ban |
 
 ::: info What `/status` reports
-- **Platform cookies:** Reports credential/cookie state for the 7 primary cookie-configured platforms (`bilibili`, `youtube`, `xiaohongshu`, `twitter`, `weibo`, `xiaoheihe`, `douyin`).
+- **Platform cookies:** Reports credential/cookie state for `bilibili`, `youtube` (`ytdlp_cookies_file`), `xiaohongshu`, `xiaoheihe`, `douyin`, `instagram`, and `wechatchannel`. A configured `twitter` or `weibo` cookie is shown as `not used`.
 - **Tools:** Probes whether `ffmpeg` is available on `PATH` / `ffmpeg_path`, and reports `yt-dlp` as `configured` when either `ytdlp_path` or `ytdlp_cookies_file` is set in `config.json`.
 :::
 

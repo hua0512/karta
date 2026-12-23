@@ -3,11 +3,13 @@ pub mod text;
 
 mod cache;
 pub(crate) mod extra;
+mod hydrate;
 mod media;
 mod text_utils;
 mod video;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -22,7 +24,7 @@ use crate::error::RenderResult;
 use crate::message::RenderOutput;
 
 pub(crate) use cache::save_png_to_cache;
-pub(crate) use media::{append_media_messages, hydrate_media, hydrate_media_for_render};
+pub use media::PendingMedia;
 pub(crate) use text_utils::split_text_segments;
 
 /// Maximum characters per text message / bundled message (QQ payload limit).
@@ -41,6 +43,8 @@ pub struct RenderOptions {
     pub forward_text_threshold: usize,
     pub forward_media_threshold: usize,
     pub download_concurrency: usize,
+    /// Time limit for fetching one audio or video file; `None` = no limit.
+    pub media_deadline: Option<Duration>,
     pub custom_font: Option<String>,
     pub emoji_enabled: bool,
     pub emoji_style: EmojiStyleConfig,
@@ -63,6 +67,7 @@ impl From<&Config> for RenderOptions {
             forward_text_threshold: config.forward_text_threshold,
             forward_media_threshold: config.forward_media_threshold,
             download_concurrency: config.download_concurrency,
+            media_deadline: config.media_deadline(),
             custom_font: config.custom_font.clone(),
             emoji_enabled: config.emoji_enabled,
             emoji_style: config.emoji_style,
@@ -79,6 +84,15 @@ impl Default for RenderOptions {
     }
 }
 
+/// A reply in two parts, so slow audio and video never hold up the rest.
+#[derive(Debug, Clone, Default)]
+pub struct Rendered {
+    /// Ready to send: the card or text, and images.
+    pub ready: Vec<RenderOutput>,
+    /// Audio and video, to be sent afterwards.
+    pub pending: PendingMedia,
+}
+
 /// Renderer trait for output generation
 #[async_trait]
 pub trait Renderer: Send + Sync {
@@ -88,7 +102,19 @@ pub trait Renderer: Send + Sync {
         &self,
         result: &ParseResult,
         downloader: &SharedDownloader,
-    ) -> RenderResult<Vec<RenderOutput>>;
+    ) -> RenderResult<Rendered>;
+}
+
+/// Replace local files with their base64 data where possible.
+pub(crate) async fn encode_base64(outputs: &mut [RenderOutput]) {
+    for output in outputs {
+        for message in output.messages_mut() {
+            for segment in &mut message.segments {
+                // Best effort: the file path still works for local clients.
+                let _ = segment.to_base64().await;
+            }
+        }
+    }
 }
 
 /// Get the appropriate renderer based on config.
@@ -97,11 +123,9 @@ pub fn get_renderer(config: &Config, data_path: PathBuf) -> Box<dyn Renderer> {
     match config.render_type {
         RenderType::Text => Box::new(text::TextRenderer::new(options)),
         RenderType::Image => {
-            let emoji_config = image::emoji::EmojiConfig::from_config(config, &data_path);
-            Box::new(image::ImageRenderer::with_emoji_config(
-                data_path,
-                options,
-                emoji_config,
+            let emoji = image::emoji::EmojiSource::from_config(config, &data_path);
+            Box::new(image::ImageRenderer::with_emoji_source(
+                data_path, options, emoji,
             ))
         }
     }

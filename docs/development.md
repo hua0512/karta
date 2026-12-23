@@ -11,7 +11,7 @@ When a message contains a recognized URL (or a QQ JSON card / mini-program share
 5. Optionally downloads and attaches media (video, images, audio), grouping galleries into platform-agnostic bundles
 6. Delivers outputs in order — card, bundle (merged-forward on QQ), standalone video/audio — via OneBot V11
 
-Identical in-flight links share one parse (single-flight), results are LRU-cached, and separate per-stage timeouts bound parsing and rendering.
+Identical in-flight links share one parse (single-flight), results are LRU-cached, and separate timeouts bound parsing, rendering, and each audio or video download. The card is sent first; audio and video follow.
 
 ## Project structure
 
@@ -27,16 +27,20 @@ karta/
 │   │   ├── cache.rs          # LRU memory cache & SHA-256-keyed file cache
 │   │   ├── config.rs         # Configuration model
 │   │   ├── http.rs           # Shared HTTP helpers (retry, redirect, headers)
+│   │   ├── http/             # Client factory, DNS, private-address guard
+│   │   ├── deadline.rs       # Splits a time limit among fallbacks
 │   │   └── html.rs           # HTML/BBCode to text converters
 │   ├── karta-platforms/      # One module per platform + create_all_parsers()
 │   ├── karta-kovi/           # Bridges karta-core to the Kovi bot framework
-│   │   ├── access_control.rs # Framework-level access-control setup
+│   │   ├── access_control.rs # Turns off Kovi's own access control
 │   │   ├── commands.rs       # Admin command handlers (/status, /ban, ...)
+│   │   ├── delivery.rs       # Sends outputs in order, one by one or as one forward
 │   │   ├── forward.rs        # OneBot forward-message sending and fallback
 │   │   ├── gate.rs           # ParseGate, concurrency cap & single-flight
 │   │   ├── input.rs          # QQ text / JSON-card URL extraction
 │   │   ├── output.rs         # karta-core MessageOutput -> Kovi Message
 │   │   ├── pipeline.rs       # Message handling, Bilibili refresh & cache cleanup
+│   │   ├── rate_limit.rs     # Per-user limit on parsed links
 │   │   ├── reaction.rs       # Emoji reaction API compatibility probing
 │   │   └── state.rs          # Runtime state persistence (state.json)
 │   ├── karta/                # Binary crate: bot entry point + karta-cli

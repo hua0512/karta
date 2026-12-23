@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -19,6 +20,10 @@ use crate::error::{DownloadError, DownloadResult};
 mod command;
 use command::DownloadKind;
 
+/// How long metadata is reused. Covers the download that follows a parse, but
+/// not much more: live status and signed thumbnail URLs go stale.
+const INFO_TTL: Duration = Duration::from_secs(10 * 60);
+
 /// Video information extracted by yt-dlp
 #[derive(Debug, Clone, Deserialize)]
 pub struct VideoInfo {
@@ -30,6 +35,12 @@ pub struct VideoInfo {
     /// Uploader name/ID
     #[serde(default)]
     pub uploader: Option<String>,
+    /// Channel page URL
+    #[serde(default)]
+    pub channel_url: Option<String>,
+    /// Uploader page URL
+    #[serde(default)]
+    pub uploader_url: Option<String>,
     /// Duration in seconds
     #[serde(default)]
     pub duration: Option<f64>,
@@ -48,6 +59,15 @@ pub struct VideoInfo {
     /// Extractor name (youtube, tiktok, etc.)
     #[serde(default)]
     pub extractor: Option<String>,
+    /// `not_live`, `is_live`, `is_upcoming`, `was_live` or `post_live`
+    #[serde(default)]
+    pub live_status: Option<String>,
+    /// Whether this is a running live stream
+    #[serde(default)]
+    pub is_live: Option<bool>,
+    /// Video codec of the chosen format; `none` when it only has sound
+    #[serde(default)]
+    pub vcodec: Option<String>,
 }
 
 impl VideoInfo {
@@ -61,6 +81,21 @@ impl VideoInfo {
             (_, Some(uploader)) => uploader.clone(),
             _ => "Unknown".to_string(),
         }
+    }
+
+    /// Page of the author, preferring the channel over the uploader.
+    pub fn author_url(&self) -> Option<&str> {
+        self.channel_url.as_deref().or(self.uploader_url.as_deref())
+    }
+
+    /// Whether the stream is still running, so a download would never finish.
+    pub fn is_live(&self) -> bool {
+        self.is_live == Some(true) || self.live_status.as_deref() == Some("is_live")
+    }
+
+    /// Whether there is only sound, as for a slideshow of photos.
+    pub fn is_audio_only(&self) -> bool {
+        self.vcodec.as_deref() == Some("none")
     }
 
     /// Get duration as u64 seconds
@@ -111,6 +146,8 @@ pub struct YtdlpDownloader {
     info_cache: Arc<Cache<String, VideoInfo>>,
     /// Coalesces concurrent metadata lookups and downloads for the same target.
     flights: Arc<SingleFlight>,
+    /// Set once `--version` worked, so later calls need not start yt-dlp again.
+    available: Arc<AtomicBool>,
 }
 
 impl YtdlpDownloader {
@@ -128,8 +165,9 @@ impl YtdlpDownloader {
 
         Self {
             config,
-            info_cache: Arc::new(Cache::new(DEFAULT_CACHE_SIZE)),
+            info_cache: Arc::new(Cache::with_ttl(DEFAULT_CACHE_SIZE, INFO_TTL)),
             flights: Arc::new(SingleFlight::default()),
+            available: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -156,6 +194,9 @@ impl YtdlpDownloader {
 
     /// Check if yt-dlp is available
     pub async fn is_available(&self) -> bool {
+        if self.available.load(Ordering::Relaxed) {
+            return true;
+        }
         // `--version` should return instantly; a hung binary reads as
         // unavailable and is reaped via kill_on_drop.
         let status = tokio::time::timeout(
@@ -168,7 +209,9 @@ impl YtdlpDownloader {
                 .status(),
         )
         .await;
-        matches!(status, Ok(Ok(s)) if s.success())
+        let available = matches!(status, Ok(Ok(s)) if s.success());
+        self.available.store(available, Ordering::Relaxed);
+        available
     }
 
     /// Directory where yt-dlp writes downloaded media (for external cleanup)

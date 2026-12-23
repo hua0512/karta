@@ -13,10 +13,13 @@ pub(super) struct PhotoInfo {
     pub(super) head_url: Option<String>,
     #[serde(rename = "userName")]
     pub(super) user_name: Option<String>,
+    /// The same video on several CDNs; empty for image posts.
     #[serde(rename = "mainMvUrls")]
     pub(super) main_mv_urls: Option<Vec<UrlInfo>>,
-    #[serde(rename = "coverUrl")]
-    pub(super) cover_url: Option<String>,
+    /// The same cover on several CDNs.
+    #[serde(rename = "coverUrls")]
+    pub(super) cover_urls: Option<Vec<UrlInfo>>,
+    /// Milliseconds.
     pub(super) duration: Option<i64>,
     pub(super) ext_params: Option<ExtParams>,
 }
@@ -28,10 +31,20 @@ pub(super) struct UrlInfo {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ExtParams {
-    pub(super) photo: Option<Vec<PhotoImage>>,
+    pub(super) atlas: Option<Atlas>,
+}
+
+/// Images of an image post: each path in `list` exists on every CDN.
+#[derive(Debug, Deserialize)]
+pub(super) struct Atlas {
+    #[serde(rename = "cdnList", default)]
+    pub(super) cdn_list: Vec<AtlasCdn>,
+    #[serde(default)]
+    pub(super) list: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct PhotoImage {
-    pub(super) url: Option<String>,
+pub(super) struct AtlasCdn {
+    /// Host name.
+    pub(super) cdn: String,
 }

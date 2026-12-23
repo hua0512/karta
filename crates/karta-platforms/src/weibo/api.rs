@@ -1,19 +1,19 @@
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct WeiboResponse {
-    pub(super) ok: Option<i32>,
+    /// Why there is no `data`.
+    pub(super) msg: Option<String>,
     pub(super) data: Option<WeiboData>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct WeiboData {
+    pub(super) bid: Option<String>,
     pub(super) text: Option<String>,
-    #[serde(rename = "created_at")]
+    /// Like `Mon Oct 21 18:30:00 +0800 2024`.
     pub(super) created_at: Option<String>,
     pub(super) user: Option<WeiboUser>,
     pub(super) page_info: Option<PageInfo>,
@@ -60,7 +60,6 @@ pub(super) struct PicInfo {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ArticleResponse {
-    pub(super) code: Option<String>,
     pub(super) msg: Option<String>,
     pub(super) data: Option<ArticleData>,
 }

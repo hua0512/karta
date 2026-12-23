@@ -1,6 +1,8 @@
 use karta_core::error::ParserError;
 use serde::Deserialize;
 
+use super::Source;
+
 #[derive(Debug, Deserialize)]
 pub(super) struct ContentFilter {
     #[serde(alias = "item_id")]
@@ -12,7 +14,7 @@ pub(super) struct ContentFilter {
 #[derive(Default)]
 pub(super) struct DetailErrors {
     filter: Option<String>,
-    last: Option<ParserError>,
+    best: Option<ParserError>,
 }
 
 impl DetailErrors {
@@ -36,8 +38,17 @@ impl DetailErrors {
         }
     }
 
-    pub fn record(&mut self, error: ParserError) {
-        self.last = Some(error);
+    /// Log why `source` failed and keep the error that says most about the
+    /// item, so a later fallback's timeout cannot hide an earlier answer.
+    pub fn record(&mut self, item_id: &str, source: Source, error: ParserError) {
+        tracing::warn!(item_id, ?source, %error, "Douyin source failed");
+        if self
+            .best
+            .as_ref()
+            .is_none_or(|best| relevance(&error) > relevance(best))
+        {
+            self.best = Some(error);
+        }
     }
 
     pub fn finish(self) -> ParserError {
@@ -50,8 +61,17 @@ impl DetailErrors {
             };
             return ParserError::ContentNotFound(format!("{message} ({reason})"));
         }
-        self.last.unwrap_or_else(|| {
+        self.best.unwrap_or_else(|| {
             ParserError::ContentNotFound("Douyin detail returned no content".into())
         })
+    }
+}
+
+/// An answer about the item, then a refusal, then a failure to ask.
+fn relevance(error: &ParserError) -> u8 {
+    match error {
+        ParserError::ContentNotFound(_) => 2,
+        ParserError::Api { .. } => 1,
+        _ => 0,
     }
 }

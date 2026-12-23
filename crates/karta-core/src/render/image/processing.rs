@@ -1,13 +1,47 @@
 //! Decode directly to display size when possible, then use portable SIMD resizing.
 
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
-use image::RgbaImage;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use libwebp_sys::{VP8StatusCode::VP8_STATUS_OK, WEBP_CSP_MODE::MODE_RGBA};
 
+use parking_lot::{Condvar, Mutex};
+
 use super::constants::MAX_COVER_HEIGHT;
+
+/// Memory for full-size source images, shared by all cards being drawn. It
+/// holds one photo of 89 megapixels (44 if it is a progressive JPEG) or several
+/// smaller ones. An image that needs more by itself is not decoded; the card
+/// shows a placeholder.
+const DECODE_MEMORY: u64 = 256 << 20;
+
+static DECODING: Mutex<u64> = Mutex::new(0);
+static DECODED: Condvar = Condvar::new();
+
+/// A share of [`DECODE_MEMORY`], given back when dropped.
+pub(super) struct DecodeMemory(u64);
+
+impl DecodeMemory {
+    /// Wait for `bytes` of memory; `None` if there will never be as much.
+    fn reserve(bytes: u64) -> Option<Self> {
+        if bytes > DECODE_MEMORY {
+            return None;
+        }
+        let mut used = DECODING.lock();
+        DECODED.wait_while(&mut used, |used| *used + bytes > DECODE_MEMORY);
+        *used += bytes;
+        Some(Self(bytes))
+    }
+}
+
+impl Drop for DecodeMemory {
+    fn drop(&mut self) {
+        *DECODING.lock() -= self.0;
+        DECODED.notify_all();
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Thumbnail {
@@ -173,37 +207,101 @@ fn bounded_webp_thumbnail(path: &Path) -> bool {
     status == VP8_STATUS_OK
         && config.input.format == 1
         && config.input.has_animation == 0
-        && (config.input.width as u64 * config.input.height as u64 * 4)
-            <= image::Limits::default().max_alloc.unwrap_or(u64::MAX)
+        && (config.input.width as u64 * config.input.height as u64 * 4) <= DECODE_MEMORY
 }
 
 pub(super) fn load_thumbnail(path: &Path, request: Thumbnail) -> Option<RgbaImage> {
     let bytes = std::fs::read(path).ok()?;
     // Inspect the bitstream, not the filename: CDN files often have no suffix.
-    if image::guess_format(&bytes).ok() == Some(image::ImageFormat::WebP)
+    if image::guess_format(&bytes).ok() == Some(ImageFormat::WebP)
         && let Some(image) = decode_webp(&bytes, request)
     {
         return Some(image);
     }
 
     // Retain the existing codecs, including first-frame animated WebP fallback.
-    let decoded = image::load_from_memory(&bytes).ok()?;
-    let has_alpha = decoded.color().has_alpha();
-    let plan = ResizePlan::new(decoded.width(), decoded.height(), request)?;
-    let source = decoded.into_rgba8();
+    let (source, _memory) = decode(&bytes)?;
+    let plan = ResizePlan::new(source.width(), source.height(), request)?;
     if plan.left == 0
         && plan.top == 0
         && plan.width == source.width()
         && plan.height == source.height()
     {
-        return Some(source);
+        return Some(source.into_rgba8());
     }
-    let mut output = RgbaImage::new(plan.width, plan.height);
-    // Crop through an image view, avoiding a full-resolution square copy.
-    Resizer::new()
-        .resize(&source, &mut output, &plan.options().use_alpha(has_alpha))
+    // Resize in the source's own pixel format and crop through an image view:
+    // a photo is never copied at full resolution.
+    let mut output = DynamicImage::new(plan.width, plan.height, source.color());
+    let options = plan.options().use_alpha(source.color().has_alpha());
+    Resizer::new().resize(&source, &mut output, &options).ok()?;
+    Some(output.into_rgba8())
+}
+
+/// Decode an image after checking the size its header states.
+///
+/// Blocks while other images use up [`DECODE_MEMORY`]. Keep the returned share
+/// for as long as the image.
+pub(super) fn decode(bytes: &[u8]) -> Option<(DynamicImage, DecodeMemory)> {
+    let mut limits = Limits::no_limits();
+    limits.max_alloc = Some(DECODE_MEMORY);
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
         .ok()?;
-    Some(output)
+    reader.limits(limits);
+    let is_jpeg = reader.format() == Some(ImageFormat::Jpeg);
+    let decoder = reader.into_decoder().ok()?;
+    let decoded = decoder.total_bytes();
+    let extra = if is_jpeg {
+        jpeg_coefficients_size(bytes)
+    } else if decoder.color_type().has_alpha() {
+        // Resizing makes a copy with premultiplied alpha.
+        decoded
+    } else {
+        0
+    };
+    let memory = DecodeMemory::reserve(decoded.saturating_add(extra))?;
+    let image = DynamicImage::from_decoder(decoder).ok()?;
+    Some((image, memory))
+}
+
+/// Memory for the coefficients of a JPEG, two bytes for every sample.
+///
+/// They are kept for the whole image if it takes several scans to complete it,
+/// as in progressive files. Otherwise it is decoded row by row.
+fn jpeg_coefficients_size(bytes: &[u8]) -> u64 {
+    let (mut size, mut components) = (0, 0);
+    let mut rest = bytes;
+    while let Some(at) = rest.iter().position(|&byte| byte == 0xFF) {
+        rest = &rest[at + 1..];
+        let [marker, high, low, segment @ ..] = rest else {
+            break;
+        };
+        match (marker, segment) {
+            // Fill bytes and markers without a segment
+            (0x00 | 0x01 | 0xD0..=0xD8 | 0xFF, _) => continue,
+            (0xC0..=0xC2, [_, h1, h0, w1, w0, count, sampling @ ..]) => {
+                let pixels = u64::from(u16::from_be_bytes([*w1, *w0]))
+                    * u64::from(u16::from_be_bytes([*h1, *h0]));
+                let factors = || {
+                    let entries = sampling.as_chunks::<3>().0.iter();
+                    entries
+                        .take(usize::from(*count))
+                        .map(|[_, factors, _]| (u64::from(factors >> 4), u64::from(factors & 15)))
+                };
+                let samples: u64 = factors().map(|(h, v)| h * v).sum();
+                let full = factors().map(|(h, _)| h).max().unwrap_or(1)
+                    * factors().map(|(_, v)| v).max().unwrap_or(1);
+                size = 2 * pixels * samples / full.max(1);
+                // No scan of a progressive file completes the image.
+                components = if *marker == 0xC2 { 0 } else { *count };
+            }
+            (0xDA, [count, ..]) => return if *count == components { 0 } else { size },
+            _ => {}
+        }
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        rest = rest.get(1 + length..).unwrap_or_default();
+    }
+    size
 }
 
 fn decode_webp(bytes: &[u8], request: Thumbnail) -> Option<RgbaImage> {
@@ -217,11 +315,16 @@ fn decode_webp(bytes: &[u8], request: Thumbnail) -> Option<RgbaImage> {
     }
     let width = u32::try_from(config.input.width).ok()?;
     let height = u32::try_from(config.input.height).ok()?;
-    // Keep the image crate's default decoded-byte limit for source images too.
     let decoded_bytes = u64::from(width) * u64::from(height) * 4;
-    if decoded_bytes > image::Limits::default().max_alloc.unwrap_or(u64::MAX) {
+    if decoded_bytes > DECODE_MEMORY {
         return None;
     }
+    // Lossy images are scaled row by row, all others decoded in full first.
+    let _memory = if config.input.format == 1 {
+        None
+    } else {
+        Some(DecodeMemory::reserve(decoded_bytes)?)
+    };
     let plan = ResizePlan::new(width, height, request)?;
     let mut output = RgbaImage::new(plan.width, plan.height);
     config.options.use_cropping = 1;
@@ -279,7 +382,7 @@ pub(super) fn resize(source: &RgbaImage, width: u32, height: u32, filter: Filter
 
 #[cfg(test)]
 mod tests {
-    use image::{ImageFormat, Rgba};
+    use image::Rgba;
 
     use super::*;
 
@@ -337,6 +440,121 @@ mod tests {
         std::fs::write(&lossy, &bytes[..12]).unwrap();
         assert!(!bounded_webp_thumbnail(&lossy));
         assert!(!bounded_webp_thumbnail(&directory.path().join("missing")));
+    }
+
+    #[test]
+    fn images_too_large_to_decode_are_refused_by_their_header() {
+        // One pixel on a canvas of the given size, which GIF decoders allocate.
+        let gif = |side: u16| {
+            let [low, high] = side.to_le_bytes();
+            let mut bytes = b"GIF89a".to_vec();
+            bytes.extend([low, high, low, high, 0x80, 0, 0]);
+            bytes.extend([200, 100, 50, 0, 0, 0]);
+            bytes.extend([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B]);
+            bytes
+        };
+        let (small, _memory) = decode(&gif(20)).expect("valid GIF");
+        assert_eq!((small.width(), small.height()), (20, 20));
+        assert!(decode(&gif(9_000)).is_none(), "324 MB of pixels");
+
+        let (width, height) = (8_192, 8_193);
+        assert!(DecodeMemory::reserve(width * height * 4).is_none());
+    }
+
+    #[test]
+    fn progressive_jpegs_count_with_their_coefficients() {
+        use base64::Engine as _;
+
+        // A grey 16 by 16 pixel image
+        const PROGRESSIVE: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAFA3PEY8MlBGQUZaVVBfeMiCeG5uePWvuZHI////////////////////////////////////////////////////wgALCAAQABABAREA/8QAFgABAQEAAAAAAAAAAAAAAAAAAAID/9oACAEBAAAAAbYP/8QAFRABAQAAAAAAAAAAAAAAAAAAABH/2gAIAQEAAQUCqqr/xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAY/Ah//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAE/IQH/2gAIAQEAAAAQ/wD/xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAE/EB//2Q==";
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(PROGRESSIVE)
+            .unwrap();
+        let (image, memory) = decode(&bytes).expect("valid JPEG");
+        assert_eq!((image.color().channel_count(), memory.0), (1, 256 * 3));
+
+        let mut baseline = Cursor::new(Vec::new());
+        let source = DynamicImage::new_rgb8(16, 16);
+        source.write_to(&mut baseline, ImageFormat::Jpeg).unwrap();
+        let (_, memory) = decode(baseline.get_ref()).expect("valid JPEG");
+        assert_eq!(memory.0, 256 * 3);
+
+        // (frame marker, sampling of the components, components in the scan)
+        for (marker, sampling, scan, bytes_per_pixel) in [
+            (0xC2, vec![0x11, 0x11, 0x11], 3, 6),
+            (0xC2, vec![0x22, 0x11, 0x11], 1, 3),
+            (0xC0, vec![0x22, 0x11, 0x11], 3, 0),
+            // One scan for each component
+            (0xC0, vec![0x22, 0x11, 0x11], 1, 3),
+        ] {
+            let count = sampling.len() as u8;
+            let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0xFF, 0xDA, 0xFF];
+            bytes.extend([0xFF, marker, 0, 8 + 3 * count, 8, 0x20, 0, 0x10, 0, count]);
+            bytes.extend(sampling.iter().flat_map(|&factors| [1, factors, 0]));
+            bytes.extend([0xFF, 0xDA, 0, 6 + 2 * scan, scan]);
+            assert_eq!(
+                jpeg_coefficients_size(&bytes),
+                0x2000 * 0x1000 * bytes_per_pixel,
+                "{marker:X} {sampling:X?} {scan}"
+            );
+        }
+    }
+
+    #[test]
+    fn images_decoded_at_once_share_the_memory_limit() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        const SIZE: u64 = DECODE_MEMORY / 5 * 2;
+        let held = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let memory = DecodeMemory::reserve(SIZE).unwrap();
+                    let now = held.fetch_add(SIZE, Ordering::SeqCst) + SIZE;
+                    assert!(now <= DECODE_MEMORY);
+                    std::thread::sleep(Duration::from_millis(5));
+                    held.fetch_sub(SIZE, Ordering::SeqCst);
+                    drop(memory);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn every_pixel_format_is_resized() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = DynamicImage::ImageRgba8(RgbaImage::from_fn(320, 160, |x, _| {
+            Rgba(if (80..240).contains(&x) {
+                [90, 90, 90, 255]
+            } else {
+                [255, 255, 255, 255]
+            })
+        }));
+        for source in [
+            DynamicImage::from(source.to_luma8()),
+            source.to_luma_alpha8().into(),
+            source.to_rgb8().into(),
+            source.to_rgba8().into(),
+            source.to_luma16().into(),
+            source.to_luma_alpha16().into(),
+            source.to_rgb16().into(),
+            source.to_rgba16().into(),
+        ] {
+            let path = directory.path().join("image");
+            source.save_with_format(&path, ImageFormat::Png).unwrap();
+            let request = Thumbnail::Grid {
+                size: 80,
+                square: true,
+            };
+            let thumb = load_thumbnail(&path, request).unwrap();
+            assert_eq!(thumb.dimensions(), (80, 80));
+            for (x, y) in [(2, 2), (40, 40), (77, 77)] {
+                let [red, green, blue, alpha] = thumb.get_pixel(x, y).0;
+                let is_grey = [red, green, blue].iter().all(|c| c.abs_diff(90) <= 1);
+                assert!(is_grey && alpha == 255, "{:?}: {red}", source.color());
+            }
+        }
     }
 
     #[test]

@@ -2,39 +2,21 @@
 
 use karta_core::Platform;
 use karta_core::data::{Author, Content, GraphicsContent, ImageContent, ParseResult};
-use karta_core::error::{ParserError, Result};
+use karta_core::error::Result;
 
 use super::BilibiliParser;
-use super::api::{ApiResponse, FavoritesInfo};
+use super::api::FavoritesInfo;
 
 const API_FAVORITE_INFO: &str = "https://api.bilibili.com/x/v3/fav/resource/list";
 
 impl BilibiliParser {
     /// Parse favorites list
     pub(super) async fn fetch_favorites(&self, fav_id: &str) -> Result<ParseResult> {
-        let client = self.downloader.client();
-
         let params = [("media_id", fav_id), ("ps", "20"), ("pn", "1")];
-
-        let response: ApiResponse<FavoritesInfo> = client
-            .get(API_FAVORITE_INFO)
-            .headers(self.get_headers().await)
-            .query(&params)
-            .send()
+        let fav_data: FavoritesInfo = self
+            .get_api(API_FAVORITE_INFO, &params)
             .await?
-            .json()
-            .await?;
-
-        if response.code != 0 {
-            return Err(ParserError::Api {
-                code: response.code,
-                message: response.message.unwrap_or_default(),
-            });
-        }
-
-        let fav_data = response
-            .data
-            .ok_or_else(|| ParserError::ContentNotFound("Favorites data not found".to_string()))?;
+            .into_data("Favorites data")?;
 
         Ok(build_favorites_result(&fav_data, fav_id))
     }

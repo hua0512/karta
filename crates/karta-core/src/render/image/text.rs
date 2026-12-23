@@ -4,26 +4,46 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use image::{RgbaImage, imageops};
+use swash::text::cluster::Boundary;
+use swash::text::{ClusterBreak, analyze};
 
-use super::emoji::{TextSegment, segment_text};
+use super::constants::{MAX_TEXT_CHARS, MAX_TEXT_LINES};
+use super::emoji::{TextSegment, find_emojis, segment_text};
 use super::types::FontInfo;
 
-/// Normalize a plain-text (non-emoji) run by replacing tabs with spaces and
-/// stripping stray U+FE0F variation selectors that would otherwise draw as
-/// missing-glyph boxes.
+/// The character to draw for `c`: a plain space for every kind of space,
+/// `None` for control and formatting characters, which have no glyph.
+pub fn printable(c: char) -> Option<char> {
+    match c {
+        // The wide space indents Chinese paragraphs. Joiners shape the letters
+        // around them and are dropped after that.
+        '\u{3000}' | '\u{200C}' | '\u{200D}' => Some(c),
+        // Blank Braille pattern and Hangul filler, used as spaces.
+        '\u{2800}' | '\u{3164}' => Some(' '),
+        '\u{AD}'
+        | '\u{34F}'
+        | '\u{61C}'
+        | '\u{115F}'..='\u{1160}'
+        | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0000}'..='\u{E0FFF}' => None,
+        _ if c.is_whitespace() => Some(' '),
+        _ if c.is_control() => None,
+        _ => Some(c),
+    }
+}
+
+/// Reduce a plain-text (non-emoji) run to the characters that are drawn.
 fn sanitize_text_run(text: &str) -> Cow<'_, str> {
-    if !text.contains(['\t', '\u{FE0F}']) {
+    if text.chars().all(|c| printable(c) == Some(c)) {
         return Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\t' => out.push(' '),
-            '\u{FE0F}' => {}
-            _ => out.push(c),
-        }
-    }
-    Cow::Owned(out)
+    Cow::Owned(text.chars().filter_map(printable).collect())
 }
 
 /// Emoji string -> base emoji image, prefetched asynchronously before the
@@ -31,103 +51,188 @@ fn sanitize_text_run(text: &str) -> Cow<'_, str> {
 pub type EmojiImageMap = HashMap<String, RgbaImage>;
 
 /// Characters that should not appear at the start of a line
-const NO_LINE_START_PUNCTUATION: &str = "，。！？；：、）】》〉」』〕〗〙〛…—·,.;:!?)]}";
+const NO_LINE_START_PUNCTUATION: &str = "，。！？；：、）】》〉」』〕〗〙〛”’…—·,.;:!?)]}";
 
-/// Wrap text to fit within a maximum width, with CJK and emoji support
+/// The start of `text` that can end up on a card. Longer texts are cut before
+/// any work is spent on them.
+pub fn drawable_part(text: &str) -> &str {
+    let text = text.trim_end();
+    let mut lines = 1;
+    for (count, (offset, c)) in text.char_indices().enumerate() {
+        lines += usize::from(c == '\n');
+        if lines > MAX_TEXT_LINES || count == MAX_TEXT_CHARS {
+            return &text[..offset];
+        }
+    }
+    text
+}
+
+/// A character with its marks, or an emoji: the smallest unit of a line.
+struct Atom {
+    /// Byte range in the cleaned text.
+    start: usize,
+    end: usize,
+    width: u32,
+    is_space: bool,
+    /// Whether a line may start here.
+    may_start: bool,
+    /// Whether this is punctuation that belongs to the text before it.
+    is_closing: bool,
+}
+
+/// Reduce one paragraph to what is drawn and measure it.
+fn measure(paragraph: &str, font: &FontInfo) -> (String, Vec<Atom>) {
+    let mut clean = String::with_capacity(paragraph.len());
+    let mut atoms: Vec<Atom> = Vec::new();
+    let mut emojis = find_emojis(paragraph).into_iter().peekable();
+    let mut emoji_end = 0;
+    let mut may_break = false;
+    // Line break opportunities as defined by Unicode (UAX #14).
+    let analysis = analyze(paragraph.chars());
+    for ((offset, c), (properties, boundary)) in paragraph.char_indices().zip(analysis) {
+        if offset < emoji_end {
+            continue;
+        }
+        may_break |= boundary >= Boundary::Line;
+        let start = clean.len();
+        let width = if let Some(emoji) = emojis.next_if(|emoji| emoji.start == offset) {
+            emoji_end = emoji.end;
+            clean.push_str(&emoji.emoji);
+            // Emoji are drawn as squares of the font size.
+            font.size as u32
+        } else {
+            let Some(c) = printable(c) else { continue };
+            clean.push(c);
+            font.get_char_width(c)
+        };
+        let is_mark = matches!(
+            properties.cluster_break(),
+            ClusterBreak::EX | ClusterBreak::SM | ClusterBreak::ZWJ
+        );
+        if let Some(base) = atoms.last_mut().filter(|_| is_mark) {
+            base.end = clean.len();
+            base.width += width;
+        } else {
+            let is_closing = NO_LINE_START_PUNCTUATION.contains(c);
+            atoms.push(Atom {
+                start,
+                end: clean.len(),
+                width,
+                is_space: clean[start..].trim().is_empty(),
+                may_start: may_break && !is_closing,
+                is_closing,
+            });
+        }
+        may_break = false;
+    }
+    (clean, atoms)
+}
+
+/// Wrap text to fit within a maximum width, with CJK and emoji support.
 ///
-/// # Arguments
-/// * `text` - The text to wrap
-/// * `max_width` - Maximum width in pixels
-/// * `font` - Font information for width calculation
-///
-/// # Returns
-/// A vector of wrapped lines
-pub fn wrap_text(text: &str, max_width: u32, font: &FontInfo) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
+/// Words stay whole unless they are wider than a line. One closing punctuation
+/// mark may hang over the edge; more of them take the character before them to
+/// the next line. Text beyond `max_lines` is replaced by "…".
+pub fn wrap_text(text: &str, max_width: u32, font: &FontInfo, max_lines: usize) -> Vec<String> {
+    let drawable = drawable_part(text);
+    let mut is_cut = drawable.len() < text.trim_end().len();
+    let mut lines = Vec::new();
+    for paragraph in drawable.lines() {
+        wrap_paragraph(paragraph, max_width, font, max_lines, &mut lines);
+        if lines.len() > max_lines {
+            is_cut = true;
+            break;
+        }
+    }
+    if is_cut {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            *last = ellipsize(last, max_width, font);
+        }
+    }
+    lines
+}
+
+/// Append the lines of one paragraph, stopping when there are more than
+/// `max_lines`.
+fn wrap_paragraph(
+    paragraph: &str,
+    max_width: u32,
+    font: &FontInfo,
+    max_lines: usize,
+    lines: &mut Vec<String>,
+) {
+    let (clean, mut atoms) = measure(paragraph, font);
+
+    // A word that is wider than a line can break at every character.
+    for word in atoms.chunk_by_mut(|_, next| !next.may_start) {
+        let width: u32 = word
+            .iter()
+            .filter(|atom| !atom.is_space)
+            .map(|atom| atom.width)
+            .sum();
+        if width > max_width {
+            let mut after_closing = false;
+            for atom in word {
+                // So can a long row of marks.
+                atom.may_start = !atom.is_closing || after_closing;
+                after_closing = atom.is_closing;
+            }
+        }
     }
 
-    let mut lines = Vec::new();
-
-    // Split by newlines first (preserve paragraphs)
-    for paragraph in text.lines() {
-        if paragraph.is_empty() {
-            lines.push(String::new());
+    let mut line_start = 0;
+    let mut width = 0;
+    let mut last_break = None;
+    let mut index = 0;
+    let mut push = |atoms: &[Atom]| {
+        let line = match atoms {
+            [first, .., last] => &clean[first.start..last.end],
+            [only] => &clean[only.start..only.end],
+            [] => "",
+        };
+        lines.push(line.trim_end().to_string());
+        lines.len() > max_lines
+    };
+    while index < atoms.len() {
+        let atom = &atoms[index];
+        if atom.may_start && index > line_start {
+            last_break = Some(index);
+        }
+        let fits = width + atom.width <= max_width;
+        let hangs = atom.is_space || (atom.is_closing && width <= max_width);
+        if fits || hangs || index == line_start {
+            width += atom.width;
+            index += 1;
             continue;
         }
 
-        // Segment text into emoji and non-emoji parts
-        let segments = segment_text(paragraph);
-
-        let mut current_line = String::new();
-        let mut current_width: u32 = 0;
-
-        for segment in segments {
-            match segment {
-                TextSegment::Text(text_part) => {
-                    // Process each character in the sanitized text part
-                    let clean = sanitize_text_run(&text_part);
-                    for c in clean.chars() {
-                        let char_width = font.get_char_width(c);
-
-                        // If current line is empty, always add the character
-                        if current_line.is_empty() {
-                            current_line.push(c);
-                            current_width = char_width;
-                            continue;
-                        }
-
-                        // If this is punctuation that shouldn't start a line, add it anyway
-                        if NO_LINE_START_PUNCTUATION.contains(c) {
-                            current_line.push(c);
-                            current_width += char_width;
-                            continue;
-                        }
-
-                        // Check if adding this character would exceed max width
-                        if current_width + char_width <= max_width {
-                            current_line.push(c);
-                            current_width += char_width;
-                        } else {
-                            // Start a new line
-                            lines.push(current_line);
-                            current_line = c.to_string();
-                            current_width = char_width;
-                        }
-                    }
-                }
-                TextSegment::Emoji { emoji, .. } => {
-                    // Emoji width is typically the font size
-                    let emoji_width = font.size as u32;
-
-                    // If current line is empty, always add the emoji
-                    if current_line.is_empty() {
-                        current_line.push_str(&emoji);
-                        current_width = emoji_width;
-                        continue;
-                    }
-
-                    // Check if adding this emoji would exceed max width
-                    if current_width + emoji_width <= max_width {
-                        current_line.push_str(&emoji);
-                        current_width += emoji_width;
-                    } else {
-                        // Start a new line
-                        lines.push(current_line);
-                        current_line = emoji;
-                        current_width = emoji_width;
-                    }
-                }
-            }
+        let next = last_break.take().unwrap_or(index);
+        if push(&atoms[line_start..next]) {
+            return;
         }
-
-        // Don't forget the last line
-        if !current_line.is_empty() {
-            lines.push(current_line);
+        line_start = next;
+        while line_start < index && atoms[line_start].is_space {
+            line_start += 1;
         }
+        width = atoms[line_start..index].iter().map(|atom| atom.width).sum();
     }
+    push(&atoms[line_start..]);
+}
 
-    lines
+/// Cut a line so that it fits into `max_width` with "…" at the end.
+pub fn ellipsize(line: &str, max_width: u32, font: &FontInfo) -> String {
+    let mut room = max_width.saturating_sub(font.get_text_width("…"));
+    let (clean, atoms) = measure(line, font);
+    let mut end = 0;
+    for atom in atoms {
+        if atom.width > room {
+            break;
+        }
+        room -= atom.width;
+        end = atom.end;
+    }
+    format!("{}…", clean[..end].trim_end())
 }
 
 /// Draw multiple lines of text, compositing prefetched emoji images.
@@ -253,7 +358,7 @@ mod tests {
             include_bytes!("../../../../../resources/fonts/HYSongYunLangHeiW-1.ttf").as_slice(),
         )
         .expect("Failed to load embedded font");
-        // CJK characters and emoji are 24 px wide at this size.
+        // CJK characters take 20 px and emoji 24 px at this size.
         FontInfo::new(font, Rgba([0, 0, 0, 255]), 24.0)
     }
 
@@ -275,6 +380,54 @@ mod tests {
                 &["你好。", "世界"],
             ),
             (
+                "one closing mark hangs over the edge",
+                "你好世界。",
+                96,
+                &["你好世界。"],
+            ),
+            (
+                "more of them take a character along",
+                "你好世界）。”",
+                96,
+                &["你好世", "界）。”"],
+            ),
+            (
+                "a row of marks wraps, too",
+                "你好！！！！！！",
+                96,
+                &["你好！！！", "！！！"],
+            ),
+            (
+                "opening marks do not end a line",
+                "你好世《界》",
+                96,
+                &["你好世", "《界》"],
+            ),
+            (
+                "Latin words stay whole",
+                "I do not split words",
+                96,
+                &["I do not", "split", "words"],
+            ),
+            (
+                "a word next to Chinese text moves to the next line",
+                "你好世界Rust语言",
+                120,
+                &["你好世界", "Rust语言"],
+            ),
+            (
+                "words wider than a line break anywhere",
+                "WWWWWWWWWW",
+                96,
+                &["WWWWW", "WWWWW"],
+            ),
+            (
+                "all kinds of spaces are plain spaces, invisible characters are dropped",
+                "a\u{A0}b\u{2009}c\u{200B}d\u{FEFF}e\u{202E}f",
+                1000,
+                &["a b cdef"],
+            ),
+            (
                 "tabs become spaces and stray variation selectors are stripped",
                 "a\tb\u{FE0F}c",
                 1000,
@@ -288,7 +441,25 @@ mod tests {
         }
         let font = test_font();
         for (case, text, width, expected) in cases {
-            assert_eq!(wrap_text(text, width, &font), expected, "{case}");
+            assert_eq!(wrap_text(text, width, &font, 100), expected, "{case}");
         }
+    }
+
+    #[test]
+    fn long_texts_are_cut_with_a_visible_mark() {
+        let font = test_font();
+        assert_eq!(wrap_text("一\n二\n三", 96, &font, 3), ["一", "二", "三"]);
+        assert_eq!(wrap_text("一\n二\n三\n", 96, &font, 3).len(), 3);
+        assert_eq!(wrap_text("一\n二\n三\n四", 96, &font, 3)[2], "三…");
+        // The mark takes the place of text in a line that is full.
+        let lines = wrap_text(&"字".repeat(100), 96, &font, 2);
+        assert_eq!(lines, ["字字字字", "字字字…"]);
+
+        // Texts too long to be measured in full are marked as well.
+        let lines = wrap_text(&"a\n".repeat(5_000), 96, &font, 1_000);
+        assert_eq!(lines.len(), MAX_TEXT_LINES);
+        assert_eq!(lines.last().unwrap(), "a…");
+        let lines = wrap_text(&"字".repeat(MAX_TEXT_CHARS + 1), 240_000, &font, 1_000);
+        assert!(lines.last().unwrap().ends_with("字…"));
     }
 }

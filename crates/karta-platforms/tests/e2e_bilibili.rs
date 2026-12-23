@@ -24,6 +24,9 @@ const MIXIN_KEY: &str = "ea1db124af3c7062474693fa704f4ff8";
 const ROTATED_MIXIN_KEY: &str = "4af39007a1f5828008aecf30cae44936";
 
 const COOKIE: &str = "SESSDATA=sess; bili_jct=csrf; DedeUserID=1";
+const DYNAMIC_DETAIL: &str = "/x/polymer/web-dynamic/v1/detail";
+const OPUS_DETAIL: &str = "/x/polymer/web-dynamic/v1/opus/detail";
+const LIVE_API: &str = "api.live.bilibili.com";
 
 /// nav as an anonymous visitor sees it: code -101, keys still present.
 fn nav_reply(img_key: &str, sub_key: &str) -> Reply {
@@ -913,7 +916,13 @@ async fn bm_audio_sends_range_omits_cookie_and_falls_back_on_567() {
     let [Content::Audio(audio)] = result.contents.as_slice() else {
         panic!("expected one audio item, got {:?}", result.contents);
     };
-    let path = audio.path.as_ref().expect("downloaded audio path");
+    assert!(audio.duration.is_some());
+    // The card must not wait for the file.
+    assert_eq!((primary_cdn.hits(), backup_cdn.hits()), (0, 0));
+
+    let download = audio.deferred.as_ref().expect("a deferred download");
+    let path = download.run().await.unwrap();
+    assert_eq!(path.extension().unwrap(), "m4a");
     assert_eq!(std::fs::read(path).unwrap(), b"audio-bytes");
     assert_eq!((primary_cdn.hits(), backup_cdn.hits()), (1, 1));
 
@@ -1001,6 +1010,29 @@ async fn opus_dynamic_falls_back_to_major_opus_when_opus_endpoint_fails() {
     assert_eq!(
         gallery.images[0].url.as_deref(),
         Some("https://i0.hdslb.com/bfs/new_dyn/fallback.jpg")
+    );
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn article_without_any_source_reports_the_api_error() {
+    let bili = Bili::anonymous().await;
+    bili.fake
+        .route(WWW, "GET", "/read/cv523868")
+        .reply(Reply::ok().body("<html>no state</html>"));
+    bili.fake
+        .route(API, "GET", "/x/article/view?id=523868")
+        .reply(Reply::ok().json(&json!({ "code": -509, "message": "请求过于频繁，请稍后再试" })));
+
+    let error = bili
+        .engine
+        .parse("https://www.bilibili.com/read/cv523868")
+        .await
+        .expect_err("no source has the article");
+
+    assert!(
+        matches!(&error, ParserError::Api { code: -509, .. }),
+        "{error:?}"
     );
     bili.fake.assert_no_unmatched();
 }
@@ -1154,5 +1186,386 @@ async fn article_redirect_opus_failure_does_not_retry_same_dyn_id() {
     assert_eq!(result.title.as_deref(), Some("【测试】专栏标题"));
     assert_eq!(opus.hits(), 1, "same opus id must not be queried twice");
     assert_eq!(article_api.hits(), 1);
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn login_stays_on_the_api_and_the_refresh_token_stays_home() {
+    let config_cookie = format!("{COOKIE}; ac_time_value=refresh-token");
+    let bili = Bili::start(json!({ "download_media": false, "bili_cookie": config_cookie })).await;
+    let short = bili
+        .fake
+        .route("b23.tv", "GET", "/abc123")
+        .reply(Reply::redirect("https://www.bilibili.com/read/cv523868"));
+    let page = bili
+        .fake
+        .route(WWW, "GET", "/read/cv523868")
+        .reply(Reply::ok().content_type("text/html").body("<html></html>"));
+    let article = bili
+        .fake
+        .route(API, "GET", "/x/article/view?id=523868")
+        .reply(FIXTURES.json("bilibili_article_view.json"));
+
+    let result = bili.parse("https://b23.tv/abc123").await;
+
+    assert_eq!(result.title.as_deref(), Some("【测试】专栏标题"));
+    assert_eq!(short.hits(), 1);
+    // Once behind the short link, once to look for a redirect to an opus.
+    assert_eq!(page.hits(), 2);
+    for request in short.requests().iter().chain(&page.requests()) {
+        assert_eq!(request.header("cookie"), None, "{}", request.uri());
+    }
+    assert_api_headers(&bili.nav.last_request(), Some(COOKIE));
+    assert_api_headers(&article.last_request(), Some(COOKIE));
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn short_link_to_an_unknown_page_is_an_error_without_its_query() {
+    let bili = Bili::anonymous().await;
+    bili.fake
+        .route("b23.tv", "GET", "/abc123")
+        .reply(Reply::redirect(
+            "https://www.bilibili.com/blackboard/x.html?share_session_id=secret&bvid=1",
+        ));
+    bili.fake.route(WWW, "GET", "/blackboard/x.html");
+
+    let error = bili
+        .engine
+        .parse("https://b23.tv/abc123")
+        .await
+        .expect_err("not a page the parser knows");
+
+    let ParserError::PatternNotMatched(message) = &error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert!(message.contains("/blackboard/x.html"), "{message}");
+    assert!(!message.contains("secret"), "{message}");
+}
+
+#[tokio::test]
+async fn id_inside_another_sites_link_is_left_to_that_site() {
+    let bili = Bili::anonymous().await;
+    let note = "https://www.xiaohongshu.com/explore/66aabbccddeeff0011223344\
+                ?xsec_token=ABVabcdefghijkl&xsec_source=BV1xx411c7mD";
+    assert_eq!(
+        bili.engine.match_platform(note),
+        Some(Platform::Xiaohongshu)
+    );
+    assert_eq!(
+        bili.engine
+            .match_platform(&format!("{note} 视频BV1xx411c7mD")),
+        Some(Platform::Bilibili)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_clip_is_recorded_after_the_parse_and_only_once() {
+    use test_harness::tools::{FakeTool, OutputArg};
+
+    let tools = tempfile::tempdir().unwrap();
+    let ffmpeg = FakeTool::new()
+        .writes(OutputArg::Last, "clip")
+        .install(tools.path(), "ffmpeg");
+    let bili = Bili::start(json!({
+        "bili_live_record_seconds": 7,
+        "ffmpeg_path": ffmpeg.path_string(),
+    }))
+    .await;
+    bili.fake
+        .route(LIVE_API, "GET", "/room/v1/Room/get_info?room_id=23585383")
+        .reply(FIXTURES.json("bilibili_live_info.json"));
+    // The anchor is a detail: without it the room is still shown.
+    bili.fake
+        .route(
+            LIVE_API,
+            "GET",
+            "/live_user/v1/UserInfo/get_anchor_in_room?room_id=23585383",
+        )
+        .reply(Reply::status(500));
+    let play_url = bili
+        .fake
+        .route(LIVE_API, "GET", "/room/v1/Room/playUrl?cid=23585383")
+        .reply(Reply::ok().json(&json!({
+            "code": 0,
+            "data": { "durl": [{ "url": "" }, { "url": "https://live.example/a.flv?sign=1" }] }
+        })))
+        .reply(Reply::ok().json(&json!({
+            "code": 0,
+            "data": { "durl": [{ "url": "https://live.example/a.flv?sign=2" }] }
+        })));
+
+    let result = bili.parse("https://live.bilibili.com/23585383").await;
+
+    assert_eq!(result.title.as_deref(), Some("直播 - 【测试】直播间标题"));
+    assert!(result.author.is_none());
+    let [Content::Image(_), Content::Video(clip)] = result.contents.as_slice() else {
+        panic!("expected the keyframe and a clip: {:?}", result.contents);
+    };
+    assert_eq!(clip.duration, Some(7));
+    assert_eq!(play_url.hits(), 0, "parsing must not wait for the clip");
+    assert!(ffmpeg.invocations().is_empty());
+
+    let download = clip.deferred.as_ref().expect("a deferred download");
+    let path = download.run().await.expect("record");
+    assert_eq!(std::fs::read(&path).unwrap(), b"clip");
+    let argv = &ffmpeg.invocations()[0];
+    let headers = argv.iter().skip_while(|arg| *arg != "-headers").nth(1);
+    let headers = headers.expect("a header argument");
+    assert!(
+        headers.starts_with("Referer: https://live.bilibili.com/\r\nUser-Agent: "),
+        "{argv:?}"
+    );
+    assert!(
+        argv.contains(&"https://live.example/a.flv?sign=1".to_string()),
+        "{argv:?}"
+    );
+
+    // The next reply that shows this room reuses the recording.
+    assert_eq!(download.run().await.expect("reuse"), path);
+    assert_eq!(play_url.hits(), 1);
+    // Until the media cache has dropped it.
+    std::fs::remove_file(&path).unwrap();
+    let again = download.run().await.expect("record again");
+    assert_eq!(std::fs::read(again).unwrap(), b"clip");
+    assert_eq!(play_url.hits(), 2);
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn offline_room_has_no_clip() {
+    let bili = Bili::start(json!({ "bili_live_record_seconds": 7 })).await;
+    let mut room = FIXTURES.read_json("bilibili_live_info.json");
+    room["data"]["live_status"] = json!(0);
+    bili.fake
+        .route(LIVE_API, "GET", "/room/v1/Room/get_info?room_id=23585383")
+        .reply(Reply::ok().json(&room));
+    bili.fake
+        .route(
+            LIVE_API,
+            "GET",
+            "/live_user/v1/UserInfo/get_anchor_in_room?room_id=23585383",
+        )
+        .reply(Reply::status(500));
+
+    let result = bili.parse("https://live.bilibili.com/23585383").await;
+
+    only_image(&result);
+}
+
+#[tokio::test]
+async fn smart_resolution_steps_down_only_when_there_is_a_size_limit() {
+    // 90 s at 3.2 Mbit/s are 34 MiB, at 1.7 Mbit/s 18 MiB.
+    for (max_size, quality) in [(20, "720p avc1"), (0, "1080p avc1")] {
+        let bili = Bili::start(json!({
+            "download_media": false,
+            "bili_smart_resolution": true,
+            "max_size": max_size,
+        }))
+        .await;
+        bili.view();
+        bili.playurl("99999001", FIXTURES.json("bilibili_stream_info.json"));
+
+        let result = bili.parse("BV1xx411c7mD").await;
+
+        assert_eq!(
+            only_video(&result).quality.as_deref(),
+            Some(quality),
+            "max_size {max_size}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repost_of_a_deleted_dynamic_shows_the_notice() {
+    let bili = Bili::anonymous().await;
+    bili.fake
+        .route(
+            API,
+            "GET",
+            &format!("{DYNAMIC_DETAIL}?id=900000000000000001"),
+        )
+        .reply(Reply::ok().json(&json!({
+            "code": 0,
+            "message": "0",
+            "data": { "item": {
+                "id_str": "900000000000000001",
+                "type": "DYNAMIC_TYPE_FORWARD",
+                "modules": {
+                    "module_author": dynamic_author("转发者", 1001, json!(1704067300)),
+                    "module_dynamic": { "desc": { "text": "转发理由" }, "major": null }
+                },
+                "orig": {
+                    "id_str": null,
+                    "type": "DYNAMIC_TYPE_NONE",
+                    "visible": true,
+                    "modules": { "module_dynamic": {
+                        "desc": null,
+                        "major": {
+                            "type": "MAJOR_TYPE_NONE",
+                            "none": { "tips": "源动态已被作者删除" }
+                        }
+                    } }
+                }
+            } }
+        })));
+
+    let result = bili
+        .parse("https://t.bilibili.com/900000000000000001")
+        .await;
+
+    assert_eq!(result.text.as_deref(), Some("转发理由"));
+    assert_eq!(result.author.as_ref().unwrap().name, "转发者");
+    let repost = result.repost.as_deref().expect("repost");
+    assert_eq!(repost.text.as_deref(), Some("源动态已被作者删除"));
+    assert!(repost.url.is_none() && repost.author.is_none());
+    assert!(repost.contents.is_empty());
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn opus_link_falls_back_to_the_dynamic_endpoint() {
+    let bili = Bili::anonymous().await;
+    let opus = bili
+        .fake
+        .route(API, "GET", &format!("{OPUS_DETAIL}?id=998440765151510535"))
+        .reply(Reply::ok().json(&json!({ "code": -404, "message": "啥都木有" })));
+    let dynamic = bili
+        .fake
+        .route(
+            API,
+            "GET",
+            &format!("{DYNAMIC_DETAIL}?id=998440765151510535"),
+        )
+        .reply(FIXTURES.json("bilibili_dynamic_info.json"));
+
+    let result = bili
+        .parse("https://www.bilibili.com/opus/998440765151510535")
+        .await;
+
+    assert_eq!(result.text.as_deref(), Some("这是一条测试动态文字内容"));
+    assert_eq!(
+        result.url.as_deref(),
+        Some("https://www.bilibili.com/opus/998440765151510535")
+    );
+    assert!(matches!(
+        result.contents.as_slice(),
+        [Content::Graphics(gallery)] if gallery.images.len() == 2
+    ));
+    assert_eq!((opus.hits(), dynamic.hits()), (1, 1));
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn refused_streams_leave_the_cover() {
+    // Region or membership limits: PGC says so in `code`.
+    let bili = Bili::anonymous().await;
+    bili.fake
+        .route(API, "GET", "/pgc/view/web/season?ep_id=199612")
+        .reply(FIXTURES.json("bilibili_bangumi_season.json"));
+    bili.fake
+        .route(API, "GET", "/pgc/player/web/playurl?ep_id=199612")
+        .reply(Reply::ok().json(&json!({ "code": -10403, "message": "大会员专享限制" })));
+    let result = bili
+        .parse("https://www.bilibili.com/bangumi/play/ep199612")
+        .await;
+    assert_eq!(
+        result.title.as_deref(),
+        Some("【测试】番剧标题 - 第2话 继续")
+    );
+    assert_eq!(
+        only_image(&result).url.as_deref(),
+        Some("https://i0.hdslb.com/bfs/bangumi/ep_2.jpg")
+    );
+    bili.fake.assert_no_unmatched();
+
+    // Risk control: success, but only a captcha voucher inside.
+    let bili = Bili::anonymous().await;
+    bili.view();
+    bili.playurl(
+        "99999001",
+        Reply::ok().json(&json!({
+            "code": 0,
+            "message": "0",
+            "data": { "v_voucher": "voucher_1" }
+        })),
+    );
+    let result = bili.parse("BV1xx411c7mD").await;
+    assert_eq!(
+        only_image(&result).url.as_deref(),
+        Some("https://i0.hdslb.com/bfs/archive/test_cover.jpg")
+    );
+    bili.fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn hanging_summary_does_not_cost_the_video() {
+    let bili = Bili::start(json!({
+        "download_media": false,
+        "bili_cookie": COOKIE,
+        "parse_timeout": 3,
+    }))
+    .await;
+    bili.view();
+    bili.playurl("99999001", FIXTURES.json("bilibili_stream_info.json"));
+    let conclusion = bili
+        .fake
+        .route(API, "GET", "/x/web-interface/view/conclusion/get")
+        .reply(Reply::hang());
+
+    let result = bili.parse("BV1xx411c7mD").await;
+
+    assert_eq!(conclusion.hits(), 1);
+    assert_eq!(extra(&result, "ai_summary"), None);
+    assert_fixture_dash(only_video(&result));
+}
+
+#[tokio::test]
+async fn image_posts_keep_their_first_images() {
+    const NOTE: &str = "图片过多，仅附前 20 张（共 25 张）";
+    let pics: Vec<_> = (1..=25)
+        .map(|n| json!({ "url": format!("https://i0.hdslb.com/{n}.jpg"), "width": 8, "height": 6 }))
+        .collect();
+    let bili = Bili::anonymous().await;
+    bili.fake
+        .route(API, "GET", "/x/polymer/web-dynamic/v1/detail?id=1001")
+        .reply(Reply::ok().json(&json!({
+            "code": 0,
+            "message": "0",
+            "data": { "item": {
+                "id_str": "1001",
+                "type": "DYNAMIC_TYPE_DRAW",
+                "modules": {
+                    "module_author": dynamic_author("作者", 1, json!(1704153600)),
+                    "module_dynamic": { "desc": null, "major": {
+                        "type": "MAJOR_TYPE_OPUS",
+                        "opus": { "title": null, "summary": { "text": "图集" }, "pics": pics }
+                    } }
+                },
+                "orig": null
+            } }
+        })));
+    bili.fake
+        .route(API, "GET", "/x/polymer/web-dynamic/v1/opus/detail?id=1002")
+        .reply(Reply::ok().json(&json!({
+            "code": 0,
+            "message": "0",
+            "data": { "item": { "modules": [{
+                "module_type": "MODULE_TYPE_CONTENT",
+                "module_content": { "paragraphs": [{ "pic": { "pics": pics } }] }
+            }] } }
+        })));
+
+    let dynamic = bili.parse("https://t.bilibili.com/1001").await;
+    let [Content::Graphics(gallery)] = dynamic.contents.as_slice() else {
+        panic!("expected one gallery: {:?}", dynamic.contents);
+    };
+    assert_eq!(gallery.images.len(), 20);
+    assert_eq!(extra(&dynamic, "图片"), Some(NOTE));
+
+    let opus = bili.parse("https://www.bilibili.com/opus/1002").await;
+    assert_eq!(opus.images().len(), 20);
+    assert_eq!(extra(&opus, "图片"), Some(NOTE));
     bili.fake.assert_no_unmatched();
 }

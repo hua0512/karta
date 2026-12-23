@@ -1,12 +1,9 @@
-use std::future::Future;
-use std::time::Duration;
-
 use async_trait::async_trait;
-use futures::StreamExt;
 use karta_core::Platform;
 use karta_core::config::DouyinMobileConfig;
 use karta_core::constants::MOBILE_USER_AGENT;
 use karta_core::data::ParseResult;
+use karta_core::deadline;
 use karta_core::download::SharedDownloader;
 use karta_core::error::{ParserError, Result};
 use karta_core::http;
@@ -63,6 +60,40 @@ impl ContentKind {
             Self::Post
         }
     }
+
+    /// The web page of an item.
+    fn url(self, aweme_id: &str) -> String {
+        let path = match self {
+            Self::Post => "video",
+            Self::Note => "note",
+            Self::Article => "article",
+        };
+        format!("https://www.douyin.com/{path}/{aweme_id}")
+    }
+}
+
+/// One way to read an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// Detail API with the configured cookie.
+    SignedApi,
+    /// Detail API through the Open Platform's public contract.
+    AnonymousApi,
+    ArticlePage,
+    SharePage,
+    MobileApi,
+}
+
+impl Source {
+    /// Requests this source makes one after another. Each gets its own share
+    /// of the deadline.
+    fn stages(self) -> u32 {
+        match self {
+            Self::SharePage => html::STAGES,
+            Self::MobileApi => mobile::STAGES,
+            Self::SignedApi | Self::AnonymousApi | Self::ArticlePage => 1,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -76,6 +107,9 @@ pub struct DouyinParser {
     mobile: Option<DouyinMobileConfig>,
     mobile_registration: tokio::sync::Mutex<mobile::RegistrationState>,
     mobile_cache_path: Option<std::path::PathBuf>,
+    /// Visitor cookie shared by all share-page requests. Registration
+    /// failures are not kept, so later parses retry.
+    anonymous_ttwid: tokio::sync::OnceCell<String>,
     patterns: Vec<RegisteredPattern>,
 }
 
@@ -87,6 +121,7 @@ impl DouyinParser {
             mobile: None,
             mobile_registration: tokio::sync::Mutex::new(Default::default()),
             mobile_cache_path: None,
+            anonymous_ttwid: tokio::sync::OnceCell::new(),
             patterns: patterns::registered_patterns(),
         }
     }
@@ -197,25 +232,7 @@ impl DouyinParser {
             "Douyin API response headers"
         );
 
-        http::check_status(&response)?;
-
-        let data: ApiResponse = match response.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                let mut chain = Vec::new();
-                let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&e);
-                while let Some(err) = cur {
-                    chain.push(err.to_string());
-                    cur = err.source();
-                }
-                tracing::warn!(aweme_id, error_chain = ?chain, "Douyin API decode failed");
-                return Err(ParserError::Parse(format!(
-                    "Failed to parse API response: {}",
-                    e
-                )));
-            }
-        };
-
+        let data: ApiResponse = http::checked_json(response).await?;
         let item = detail_item(data, aweme_id, errors)?;
         if article
             && !item
@@ -228,104 +245,100 @@ impl DouyinParser {
             ));
         }
 
-        let mut result = build_aweme_result(&item);
-        self.probe_cdn_ratios(&mut result).await;
-        Ok(result)
+        Ok(build_aweme_result(&item))
     }
 
     // -----------------------------------------------------------------------
     // Content dispatch (API with fallback)
     // -----------------------------------------------------------------------
 
-    /// Parse content by aweme_id: try the official API first, then fall back to
-    /// HTML scraping. Both authenticated and anonymous API requests are
-    /// supported; the latter uses the Open Platform request contract.
-    async fn parse_content(&self, aweme_id: &str) -> Result<ParseResult> {
-        self.parse_content_kind(aweme_id, ContentKind::Post).await
-    }
-
-    async fn parse_content_kind(&self, aweme_id: &str, kind: ContentKind) -> Result<ParseResult> {
-        tracing::debug!(
-            aweme_id,
-            authenticated = self.cookie.is_some(),
-            "Douyin: trying official API"
-        );
+    /// Parse an item by ID from the first of its [`Source`]s that has it.
+    async fn parse_content(&self, aweme_id: &str, kind: ContentKind) -> Result<ParseResult> {
+        let sources = self.sources(kind);
+        let mut stages_left = total_stages(&sources);
         let mut errors = DetailErrors::default();
-        let article = kind == ContentKind::Article;
-        let cookie = if article {
-            None
-        } else {
-            self.cookie.as_deref()
-        };
-        let article_recovery = kind != ContentKind::Post && self.cookie.is_some();
-        // Known articles prefer the public contract even when a cookie is
-        // configured. Ordinary posts retain the existing authenticated path.
-        match detail_attempt(
-            self.parse_via_api(aweme_id, &mut errors, cookie, article),
-            if article_recovery {
-                Some(8)
-            } else {
-                self.mobile.as_ref().map(|_| 12)
-            },
-        )
-        .await
-        {
-            Ok(result) => return Ok(result),
-            Err(error) => errors.record(error),
-        }
-        if article_recovery {
-            let alternate_cookie = if article {
-                self.cookie.as_deref()
-            } else {
-                None
-            };
-            match detail_attempt(
-                self.parse_via_api(aweme_id, &mut errors, alternate_cookie, article),
-                Some(6),
-            )
-            .await
+        for source in sources {
+            tracing::debug!(aweme_id, ?source, "Douyin: trying source");
+            match self
+                .parse_from(source, aweme_id, kind, stages_left, &mut errors)
+                .await
             {
-                Ok(result) => return Ok(result),
-                Err(error) => errors.record(error),
-            }
-            match detail_attempt(self.parse_article_ssr(aweme_id), Some(8)).await {
-                Ok(result) => return Ok(result),
-                Err(error) => errors.record(error),
-            }
-        }
-        // The mobile share-page schema has no article body. Notes can still
-        // be ordinary albums, so retain that fallback for unclassified notes.
-        if !article {
-            match detail_attempt(
-                self.parse_video_html(aweme_id, &mut errors),
-                self.mobile
-                    .as_ref()
-                    .map(|_| if article_recovery { 8 } else { 16 }),
-            )
-            .await
-            {
-                Ok(result) => return Ok(result),
-                Err(error) => errors.record(error),
-            }
-        }
-        if self.mobile.is_some() {
-            match detail_attempt(self.parse_mobile_detail(aweme_id, &mut errors), Some(28)).await {
-                Ok(result)
-                    if !article || result.extra.get("类型").is_some_and(|kind| kind == "文章") =>
-                {
+                Ok(mut result) => {
+                    // Share pages already name a ratio the CDN serves.
+                    if source != Source::SharePage {
+                        self.probe_cdn_ratios(&mut result).await;
+                    }
+                    result.url.get_or_insert_with(|| kind.url(aweme_id));
                     return Ok(result);
                 }
-                Ok(_) => errors.record(ParserError::ContentNotFound(
-                    "Douyin mobile detail returned no article body".into(),
-                )),
-                Err(error) => errors.record(error),
+                Err(error) => errors.record(aweme_id, source, error),
             }
+            stages_left -= source.stages();
         }
         Err(errors.finish())
     }
 
+    /// The sources worth trying for `kind`, best first.
+    fn sources(&self, kind: ContentKind) -> Vec<Source> {
+        let mut sources = match (kind, &self.cookie) {
+            (_, None) => vec![Source::AnonymousApi],
+            // An expired cookie is refused where an anonymous request is not.
+            (ContentKind::Post, Some(_)) => vec![Source::SignedApi, Source::AnonymousApi],
+            (ContentKind::Note, Some(_)) => {
+                vec![Source::SignedApi, Source::AnonymousApi, Source::ArticlePage]
+            }
+            // Known articles prefer the public contract even when a cookie is
+            // configured.
+            (ContentKind::Article, Some(_)) => {
+                vec![Source::AnonymousApi, Source::SignedApi, Source::ArticlePage]
+            }
+        };
+        // The share-page schema has no article body. Notes can still be
+        // ordinary albums, so they keep that fallback.
+        if kind != ContentKind::Article {
+            sources.push(Source::SharePage);
+        }
+        if self.mobile.is_some() {
+            sources.push(Source::MobileApi);
+        }
+        sources
+    }
+
+    async fn parse_from(
+        &self,
+        source: Source,
+        aweme_id: &str,
+        kind: ContentKind,
+        stages_left: u32,
+        errors: &mut DetailErrors,
+    ) -> Result<ParseResult> {
+        let article = kind == ContentKind::Article;
+        match source {
+            Source::SignedApi | Source::AnonymousApi => {
+                let cookie = self
+                    .cookie
+                    .as_deref()
+                    .filter(|_| source == Source::SignedApi);
+                let request = self.parse_via_api(aweme_id, errors, cookie, article);
+                deadline::stage(stages_left, request).await
+            }
+            Source::ArticlePage => {
+                deadline::stage(stages_left, self.parse_article_ssr(aweme_id)).await
+            }
+            Source::SharePage => self.parse_video_html(aweme_id, stages_left, errors).await,
+            Source::MobileApi => {
+                let result = self.parse_mobile_detail(aweme_id, errors).await?;
+                if article && result.extra.get("类型").is_none_or(|kind| kind != "文章") {
+                    return Err(ParserError::ContentNotFound(
+                        "Douyin mobile detail returned no article body".into(),
+                    ));
+                }
+                Ok(result)
+            }
+        }
+    }
+
     async fn parse_article_ssr(&self, item_id: &str) -> Result<ParseResult> {
-        const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
         const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
         let mut headers = http::headers_with_referer_and_cookie(
             DESKTOP_USER_AGENT,
@@ -347,32 +360,10 @@ impl DouyinParser {
             .client()
             .get(format!("https://www.douyin.com/note/{item_id}"))
             .headers(headers)
-            .timeout(Duration::from_secs(8))
             .send()
             .await?;
-        http::check_status(&response)?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_PAGE_BYTES as u64)
-        {
-            return Err(ParserError::Parse(
-                "Douyin article page is too large".into(),
-            ));
-        }
-        let mut stream = response.bytes_stream();
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if body.len().saturating_add(chunk.len()) > MAX_PAGE_BYTES {
-                return Err(ParserError::Parse(
-                    "Douyin article page is too large".into(),
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let html = std::str::from_utf8(&body)
-            .map_err(|_| ParserError::Parse("Douyin article page is not UTF-8".into()))?;
-        let detail = article_ssr::extract_article(html, item_id)?;
+        let html = http::checked_text(response).await?;
+        let detail = article_ssr::extract_article(&html, item_id)?;
         let result = build_aweme_result(&detail);
         if result.contents.is_empty() {
             return Err(ParserError::ContentNotFound(
@@ -420,14 +411,13 @@ impl DouyinParser {
                 return self.parse_slides_with_fallback(video_id).await;
             }
             return self
-                .parse_content_kind(video_id, ContentKind::from_url(&final_url))
+                .parse_content(video_id, ContentKind::from_url(&final_url))
                 .await;
         }
 
-        Err(ParserError::PatternNotMatched(format!(
-            "Could not extract video ID from: {}",
-            final_url
-        )))
+        Err(ParserError::PatternNotMatched(
+            "Douyin short link does not lead to a post or live room".into(),
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -447,7 +437,7 @@ impl DouyinParser {
                 } else {
                     ContentKind::Post
                 };
-                self.parse_content_kind(&id, kind).await
+                self.parse_content(&id, kind).await
             }
             ShareTarget::Live {
                 web_rid: Some(id), ..
@@ -502,7 +492,7 @@ impl DouyinParser {
                 if self.cookie.is_none() && match_result.full_match.contains("/slides/") {
                     return self.parse_slides_with_fallback(id).await;
                 }
-                self.parse_content_kind(id, ContentKind::from_url(match_result.full_match))
+                self.parse_content(id, ContentKind::from_url(match_result.full_match))
                     .await
             }
             _ => Err(ParserError::PatternNotMatched(format!(
@@ -513,17 +503,8 @@ impl DouyinParser {
     }
 }
 
-/// Limit a fallback stage without changing the overall engine deadline.
-async fn detail_attempt<T>(
-    future: impl Future<Output = Result<T>>,
-    seconds: Option<u64>,
-) -> Result<T> {
-    match seconds {
-        Some(seconds) => tokio::time::timeout(Duration::from_secs(seconds), future)
-            .await
-            .map_err(|_| ParserError::Timeout { seconds })?,
-        None => future.await,
-    }
+fn total_stages(sources: &[Source]) -> u32 {
+    sources.iter().map(|source| source.stages()).sum()
 }
 
 /// Successful items take precedence over filter metadata in the same envelope.

@@ -1,13 +1,20 @@
+mod client;
+pub mod guard;
 mod transport;
 
+pub use client::{client_builder, dns_resolver};
 pub use transport::{RotatingDnsResolver, transport_retry_policy};
 
-use wreq::header::{HeaderMap, HeaderName, HeaderValue, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
+use futures::StreamExt;
+use wreq::header::{
+    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, REFERER, SET_COOKIE,
+    USER_AGENT,
+};
 use wreq::redirect::Policy;
 use wreq::{Client, Response, StatusCode};
 
 use crate::constants::{DEFAULT_USER_AGENT, MOBILE_USER_AGENT, Platform};
-use crate::error::{ParserError, Result};
+use crate::error::{DownloadError, ParserError, Result};
 
 /// Build a minimal header set for typical HTML/JSON fetches.
 ///
@@ -118,7 +125,7 @@ pub async fn get_with_redirect(client: &Client, url: &str, headers: HeaderMap) -
     let response = client
         .get(url)
         .headers(headers)
-        .redirect(Policy::limited(MAX_REDIRECTS))
+        .redirect(guard::redirect_policy(MAX_REDIRECTS))
         .send()
         .await?;
     Ok(response)
@@ -140,15 +147,19 @@ pub struct ResolvedRedirect {
 /// intermediate response — automatic redirect following only exposes the final
 /// response's headers, losing cookies set by the redirecting hop. The final
 /// response's body is discarded; use [`get_with_redirect`] when it is needed.
+///
+/// Short links lead wherever their creator pointed them, so `Cookie` and
+/// `Authorization` are dropped for good once a hop leaves the first origin.
 pub async fn resolve_redirect(
     client: &Client,
     url: &str,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
 ) -> Result<ResolvedRedirect> {
     let mut current = url.to_string();
     let mut set_cookies: Vec<String> = Vec::new();
 
     for _ in 0..=MAX_REDIRECTS {
+        guard::check_url(&current).map_err(DownloadError::from)?;
         let response = client
             .get(current.as_str())
             .headers(headers.clone())
@@ -183,10 +194,14 @@ pub async fn resolve_redirect(
         };
 
         // `Location` may be relative; resolve it against the current URL.
-        current = url::Url::parse(&current)
-            .and_then(|base| base.join(location))
-            .map_err(|_| ParserError::Parse(format!("invalid redirect Location: {location}")))?
-            .to_string();
+        let (base, next) = url::Url::parse(&current)
+            .and_then(|base| base.join(location).map(|next| (base, next)))
+            .map_err(|_| ParserError::Parse(format!("invalid redirect Location: {location}")))?;
+        if base.origin() != next.origin() {
+            headers.remove(COOKIE);
+            headers.remove(AUTHORIZATION);
+        }
+        current = next.into();
     }
 
     Err(ParserError::Parse(format!(
@@ -211,13 +226,49 @@ pub fn check_status(response: &Response) -> Result<()> {
     Ok(())
 }
 
-/// Check the status code and return the body text.
+/// Largest page or API response read into memory. Real ones stay well below
+/// this; media goes through the downloader, which has its own limit.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Check the status code and return the body as (lossy) UTF-8 text.
 ///
-/// Combines a status check with `.text().await` for the common pattern of
-/// "fetch page, ensure 200, read body".
+/// For the common pattern of "fetch page, ensure 200, read body". Pages in
+/// another charset need [`checked_bytes`] and their own decoding.
 pub async fn checked_text(response: Response) -> Result<String> {
+    let bytes = checked_bytes(response).await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+}
+
+/// Check the status code and decode the body as JSON.
+pub async fn checked_json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+    Ok(serde_json::from_slice(&checked_bytes(response).await?)?)
+}
+
+/// Check the status code and return the raw body, up to 16 MiB.
+pub async fn checked_bytes(response: Response) -> Result<Vec<u8>> {
     check_status(&response)?;
-    Ok(response.text().await?)
+    read_body(response).await
+}
+
+/// Read a body whatever its status, up to 16 MiB. For APIs that explain
+/// failures in the body of an error response.
+pub async fn read_body(response: Response) -> Result<Vec<u8>> {
+    let too_large = || ParserError::Parse(format!("response body exceeds {MAX_BODY_BYTES} bytes"));
+    let expected = response.content_length().unwrap_or(0) as usize;
+    if expected > MAX_BODY_BYTES {
+        return Err(too_large());
+    }
+    let mut body = Vec::with_capacity(expected);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +293,11 @@ fn is_retryable(status: StatusCode) -> bool {
     )
 }
 
+/// `url` without its query, which may carry credentials or device ids.
+fn log_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
 /// Execute a GET request with automatic retry on transient failures (429, 5xx).
 ///
 /// Uses exponential back-off: 500 ms, 1 000 ms, ...
@@ -254,24 +310,25 @@ pub async fn get_with_retry(client: &Client, url: &str, headers: HeaderMap) -> R
             tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
         }
 
-        let response = match client.get(url).headers(headers.clone()).send().await {
+        let sent = client.get(url).headers(headers.clone()).send().await;
+        let response = match sent.map_err(ParserError::from) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
-                    url,
+                    url = log_url(url),
                     attempt = attempt + 1,
                     max = MAX_RETRIES + 1,
                     error = %e,
                     "HTTP request failed"
                 );
-                last_err = Some(ParserError::Http(e));
+                last_err = Some(e);
                 continue;
             }
         };
 
         if is_retryable(response.status()) && attempt < MAX_RETRIES {
             tracing::warn!(
-                url,
+                url = log_url(url),
                 status = %response.status(),
                 attempt = attempt + 1,
                 max = MAX_RETRIES + 1,
@@ -286,7 +343,7 @@ pub async fn get_with_retry(client: &Client, url: &str, headers: HeaderMap) -> R
 
         if attempt > 0 {
             tracing::debug!(
-                url,
+                url = log_url(url),
                 retries = attempt,
                 "HTTP request succeeded after retries"
             );

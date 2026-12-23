@@ -9,6 +9,7 @@ use wreq::{Client, Response, StatusCode};
 use crate::cache::FileCache;
 use crate::constants::DEFAULT_USER_AGENT;
 use crate::error::DownloadError;
+use crate::http;
 
 use super::ProgressCallback;
 use super::single_flight::SingleFlight;
@@ -106,6 +107,7 @@ impl<'a> DownloadTransfer<'a> {
         url: &str,
         headers: Option<HeaderMap>,
     ) -> Result<Response, DownloadError> {
+        http::guard::check_url(url)?;
         let mut request = self.client.get(url);
         if let Some(headers) = headers {
             request = request.headers(headers);
@@ -191,10 +193,10 @@ impl<'a> DownloadTransfer<'a> {
         let mut downloaded = 0;
 
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(DownloadError::Http)?;
+            let chunk = chunk?;
             downloaded += chunk.len() as u64;
 
-            if downloaded > self.max_size {
+            if self.max_size > 0 && downloaded > self.max_size {
                 return Err(DownloadError::FileTooLarge {
                     size: downloaded,
                     limit: self.max_size,
@@ -216,7 +218,7 @@ impl<'a> DownloadTransfer<'a> {
         if content_length == 0 {
             return Err(DownloadError::ZeroSize);
         }
-        if content_length > self.max_size {
+        if self.max_size > 0 && content_length > self.max_size {
             return Err(DownloadError::FileTooLarge {
                 size: content_length,
                 limit: self.max_size,

@@ -38,6 +38,25 @@ pub const NAME_TIME_GAP: u32 = 5;
 pub const AVATAR_UPSCALE_FACTOR: u32 = 2;
 
 // ============================================================================
+// Limits
+// ============================================================================
+
+/// Tallest card. Many image viewers cannot show more than 16384 pixels.
+pub const MAX_CARD_HEIGHT: u32 = 16_000;
+
+/// Most lines of a body text
+pub const MAX_TEXT_LINES: usize = 120;
+
+/// More characters than the longest body text has room for
+pub const MAX_TEXT_CHARS: usize = 20_000;
+
+/// Most lines of a title. Some platforms put the whole caption there.
+pub const MAX_TITLE_LINES: usize = 20;
+
+/// Most lines of one extra detail or image caption
+pub const MAX_DETAIL_LINES: usize = 12;
+
+// ============================================================================
 // Image Processing Constants
 // ============================================================================
 
@@ -47,7 +66,7 @@ pub const MAX_COVER_HEIGHT: u32 = 800;
 /// Space between grid images
 pub const IMAGE_GRID_SPACING: u32 = 10;
 
-/// Maximum number of images to display in grid
+/// Maximum number of images to display, in a grid or one below the other
 pub const MAX_IMAGES_DISPLAY: usize = 9;
 
 // ============================================================================

@@ -1,4 +1,5 @@
 use karta_core::data::ParseResult;
+use karta_core::deadline;
 use karta_core::error::{ParserError, Result};
 use karta_core::http;
 
@@ -26,11 +27,7 @@ impl DouyinParser {
 
         let client = self.downloader.client();
         let response = client.get(&url).headers(self.api_headers()).send().await?;
-        http::check_status(&response)?;
-        let data: LiveResponse = response
-            .json()
-            .await
-            .map_err(|e| ParserError::Parse(format!("Failed to parse live response: {}", e)))?;
+        let data: LiveResponse = http::checked_json(response).await?;
 
         let live_data = data
             .data
@@ -53,7 +50,9 @@ impl DouyinParser {
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
         {
-            match self.fetch_live_reflow_room(reflow_id, "").await {
+            // A stage of its own: the response in hand is worth sending even
+            // when this one never arrives.
+            match deadline::stage(2, self.fetch_live_reflow_room(reflow_id, "")).await {
                 Ok(reflow_room) => room.merge_missing(reflow_room),
                 Err(err) => {
                     tracing::debug!(
@@ -65,11 +64,10 @@ impl DouyinParser {
             }
         }
 
-        Ok(build_live_result(
-            &room,
-            fallback_user.as_ref(),
-            enter_room_status,
-        ))
+        Ok(
+            build_live_result(&room, fallback_user.as_ref(), enter_room_status)
+                .with_url(format!("https://live.douyin.com/{room_id}")),
+        )
     }
 
     /// Live stream type 2 — webcast.amemv.com reflow API.
@@ -82,7 +80,9 @@ impl DouyinParser {
         ttwid: &str,
     ) -> Result<ParseResult> {
         let room = self.fetch_live_reflow_room(room_id, ttwid).await?;
-        Ok(build_live_result(&room, None, None))
+        Ok(build_live_result(&room, None, None).with_url(format!(
+            "https://webcast.amemv.com/douyin/webcast/reflow/{room_id}"
+        )))
     }
 
     async fn fetch_live_reflow_room(&self, room_id: &str, ttwid: &str) -> Result<LiveRoom> {
@@ -93,11 +93,10 @@ impl DouyinParser {
         );
 
         let client = self.downloader.client();
-        let response = client.get(&url).headers(self.api_headers()).send().await?;
-        http::check_status(&response)?;
-        let data: LiveReflowResponse = response.json().await.map_err(|e| {
-            ParserError::Parse(format!("Failed to parse live reflow response: {}", e))
-        })?;
+        // The configured cookie belongs to douyin.com, not to this site.
+        let headers = Self::detail_headers(None);
+        let response = client.get(&url).headers(headers).send().await?;
+        let data: LiveReflowResponse = http::checked_json(response).await?;
 
         data.data
             .and_then(|d| d.room)

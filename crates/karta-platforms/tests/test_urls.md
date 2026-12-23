@@ -31,10 +31,16 @@ which also match the embedded URL.
 | `https://youtu.be/aF_GTgeL11o?si=Bh3eeUUoJgWHyHdE` | youtu_be | `aF_GTgeL11o` | |
 | `https://www.youtube.com/watch?v=EKkzbbLYPuI` | youtube_watch | `EKkzbbLYPuI` | |
 | `https://www.youtube.com/watch?v=aF_GTgeL11o` | youtube_watch | `aF_GTgeL11o` | |
+| `https://www.youtube.com/watch?app=desktop&v=EKkzbbLYPuI` | youtube_watch | `EKkzbbLYPuI` | |
+| `https://m.youtube.com/watch?v=EKkzbbLYPuI&feature=share` | youtube_watch | `EKkzbbLYPuI` | |
 | `https://www.youtube.com/shorts/dQw4w9WgXcQ` | youtube_shorts | `dQw4w9WgXcQ` | |
+| `https://www.youtube.com/live/jfKfPfyJRdk?si=abc` | youtube_live | `jfKfPfyJRdk` | |
 | `ym https://www.youtube.com/watch?v=dQw4w9WgXcQ` | youtube_audio | `dQw4w9WgXcQ` | |
 | `ym https://youtu.be/dQw4w9WgXcQ` | youtube_audio | `dQw4w9WgXcQ` | |
 | `ym youtube.com/shorts/dQw4w9WgXcQ` | youtube_audio | `dQw4w9WgXcQ` | |
+| `ym https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM` | youtube_audio | `dQw4w9WgXcQ` | |
+| `ym https://m.youtube.com/watch?app=desktop&v=dQw4w9WgXcQ` | youtube_audio | `dQw4w9WgXcQ` | |
+| `ym https://www.youtube.com/live/jfKfPfyJRdk` | youtube_audio | `jfKfPfyJRdk` | |
 
 ## Kuaishou
 
@@ -73,6 +79,12 @@ plain ones. Short links win over a BV id in their path.
 | `https://space.bilibili.com/12345/dynamic/123456789` | space_dynamic | `123456789` | |
 | `https://space.bilibili.com/396886341/favlist?fid=311147541&ftype=create` | favorites | `311147541` | |
 | `favlist?fid=12345678` | favorites | `12345678` | |
+| `看BV1xx411c7mD这个` | bv | `BV1xx411c7mD` | `BV1xx411c7mD` |
+| `【视频】av170001，好看` | av | `170001` | |
+| `听一下bm BV1xx411c7mD这首` | bm | `BV1xx411c7mD` | |
+| `BV1xx411c7mD 2k画质` | bv | `BV1xx411c7mD` | `BV1xx411c7mD` |
+| `https://example.com/post/1 BV1xx411c7mD` | bv | `BV1xx411c7mD` | |
+| `https://example.com/BV1xx411c7mD 原视频 BV1GJ411x7h7` | bv | `BV1GJ411x7h7` | |
 | `https://live.bilibili.com/23585383` | live | `23585383` | |
 | `https://live.bilibili.com/1` | live | `1` | |
 | `https://b23.tv/YTg9oSw` | b23 | `YTg9oSw` | |
@@ -120,12 +132,16 @@ plain ones. Short links win over a BV id in their path.
 | `https://www.tiktok.com/@maligoshik/video/7472584144510373125` | tiktok | `7472584144510373125` | |
 | `https://www.tiktok.com/@arentyoubeth/video/7562414808973315383` | tiktok | `7562414808973315383` | |
 | `https://www.tiktok.com/@fdznews/video/7575810064078884116?is_from_webapp=1&sender_device=pc` | tiktok | `7575810064078884116` | |
+| `https://www.tiktok.com/@roy.daniel.40/photo/7309115411449040146` | tiktok_photo | `7309115411449040146` | |
+| `看图 https://www.tiktok.com/@roy.daniel.40/photo/7309115411449040146?_r=1 好看` | tiktok_photo | `7309115411449040146` | |
+| `https://www.tiktok.com/t/ZTabc123/` | tiktok_share | | `www.tiktok.com/t/ZTabc123/` |
+| `https://tiktok.com/t/ZTabc123?_r=1` | tiktok_share | | `tiktok.com/t/ZTabc123` |
 | `https://vm.tiktok.com/abc123` | tiktok_short | | `vm.tiktok.com/abc123` |
 | `https://vt.tiktok.com/xyz789` | tiktok_short | | `vt.tiktok.com/xyz789` |
 
 ## AcFun
 
-Multi-part URLs (`ac{id}_{part}`) capture only the acid.
+The second capture is the part of a multi-part video (`ac{id}_{part}`).
 
 | input | pattern | captures | match |
 |---|---|---|---|
@@ -133,10 +149,10 @@ Multi-part URLs (`ac{id}_{part}`) capture only the acid.
 | `https://www.acfun.cn/v/ac44260463` | acfun | `44260463` | |
 | `https://www.acfun.cn/v/ac11348130` | acfun | `11348130` | |
 | `https://www.acfun.cn/v/ac12345?quickViewId=videoInfo_new&ajaxpipe=1` | acfun | `12345` | |
-| `https://www.acfun.cn/v/ac4626695_2` | acfun | `4626695` | |
+| `https://www.acfun.cn/v/ac4626695_2` | acfun | `4626695` `2` | |
 | `https://m.acfun.cn/v/?ac=46593564` | acfun | `46593564` | |
 | `https://m.acfun.cn/v/?ac=46593564&shareType=pic` | acfun | `46593564` | |
-| `https://m.acfun.cn/v/?ac=46593564_2&shareType=pic` | acfun | `46593564` | |
+| `https://m.acfun.cn/v/?ac=46593564_2&shareType=pic` | acfun | `46593564` `2` | |
 | `看看这个 https://www.acfun.cn/v/ac87654321 不错` | acfun | `87654321` | |
 
 ## X / Twitter
@@ -218,6 +234,7 @@ chat text glued to a link is not sent upstream.
 | `https://www.xiaohongshu.com/explore/6789abcdef012345?xsec_token=AB-c_1%3D&xsec_source=pc_share，好看` | explore | `6789abcdef012345` `xsec_token=AB-c_1%3D&xsec_source=pc_share` | |
 | `https://www.xiaohongshu.com/discovery/item/6789abcdef012345?xsec_token=XYZ=好看吗` | discovery | `6789abcdef012345` `xsec_token=XYZ=` | |
 | `https://www.xiaohongshu.com/explore/6789abcdef012345?xsec_token=XYZ 快看` | explore | `6789abcdef012345` `xsec_token=XYZ` | |
+| `https://www.xiaohongshu.com/explore/66aabbccddeeff0011223344?xsec_token=ABVabcdefghijkl` | explore | `66aabbccddeeff0011223344` `xsec_token=ABVabcdefghijkl` | |
 
 ## Weibo
 
@@ -267,14 +284,22 @@ chat text glued to a link is not sent upstream.
 
 ## Instagram
 
-Stories need a cookie and are not registered with the default config.
+Stories and highlights need a cookie and are not registered with the default
+config. Share links also look like a post of a user named `share`, so they must
+win over the post pattern.
 
 | input | pattern | captures | match |
 |---|---|---|---|
 | `https://www.instagram.com/p/C0xFHGOrBN7/` | instagram_post | `C0xFHGOrBN7` | |
 | `https://instagram.com/p/ABC123_-x/` | instagram_post | `ABC123_-x` | |
 | `https://www.instagram.com/reel/DEF456/` | instagram_post | `DEF456` | |
-| `https://www.instagram.com/reels/GHI789/` | instagram_post | `GHI789` | |
+| `https://www.instagram.com/tv/JKL012/` | instagram_post | `JKL012` | |
+| `https://www.instagram.com/some.user_1/p/C0xFHGOrBN7/` | instagram_post | `C0xFHGOrBN7` | |
+| `https://www.instagram.com/some.user_1/reel/DEF456/?igsh=abc` | instagram_post | `DEF456` | |
+| `https://www.instagram.com/reels/GHI789/` | instagram_reels | `GHI789` | |
+| `https://www.instagram.com/share/reel/BARSSL4rTu` | instagram_share | | `instagram.com/share/reel/BARSSL4rTu` |
+| `https://www.instagram.com/share/p/BACiUUUYQV/` | instagram_share | | `instagram.com/share/p/BACiUUUYQV` |
+| `https://www.instagram.com/share/BACiUUUYQV` | instagram_share | | `instagram.com/share/BACiUUUYQV` |
 
 ## Xiaoheihe
 
@@ -338,8 +363,19 @@ casing. Host and path match case-insensitively, as upstream does.
 | `nav123` |
 | `trav42 is my username` |
 | `nav123?p=2` |
+| `ABV1xx411c7mD` |
+| `BV1xx411c7mDabc` |
+| `av１２３` |
+| `https://example.com/BV1xx411c7mD` |
+| `https://example.com/video/av170001?p=2` |
+| `https://example.com/?token=ABVabcdefghijkl` |
+| `https://example.com/?next=BV1xx411c7mD?p=2` |
+| `https://weibo.com/tv/show/1:1?mid=１２３` |
 | `trav42 7` |
 | `https://youtube.com/watch?v=abc123` |
+| `https://www.instagram.com/reels/audio/1234567890/` |
+| `https://www.instagram.com/some.user_1/reels/` |
+| `https://x.com/user/status/１２３４５` |
 | `看看我的日常 dailyToken67890` |
 | `查看日常 dailyToken67890` |
 | `dailyToken67890` |

@@ -14,10 +14,10 @@
 
 **常用触发方式与隐藏技巧：**
 
-- **视频与短链**：支持 `bilibili.com/video/BV…`、`b23.tv/…`、`bili2233.cn/…` 以及裸 `BV…` / `av…` 号。
+- **视频与短链**：支持 `bilibili.com/video/BV…`、`b23.tv/…`、`bili2233.cn/…` 以及裸 `BV…` / `av…` 号。其他网站链接中形似 `BV…` / `av…` 的内容会被忽略。
 - **指定分 P**：发送 `BV… <页码>`（例如 `BV1584y167sD 40`）或链接中携带 `?p=<页码>`（同样支持 `av…`）。
 - **纯音频提取**：发送 `bm BV… [分P]`（例如 `bm BV1xx411c7mD` 或 `bm BV1584y167sD 40`），仅提取并发送音频。
-- **专栏与其他**：支持专栏 `bilibili.com/read/cv…`、动态（`t.bilibili.com/…`、`bilibili.com/opus/…`）、直播间 `live.bilibili.com/…`、收藏夹与番剧。
+- **专栏与其他**：支持专栏 `bilibili.com/read/cv…`、动态（`t.bilibili.com/…`、`bilibili.com/opus/…`）、直播间 `live.bilibili.com/…`、收藏夹与番剧。动态（含图文）最多发送前 20 张图片，卡片会注明总数。
 
 **认证方式（二选一）：**
 
@@ -38,9 +38,9 @@
 ```
 
 ::: details 技术细节与回退机制
-- **匿名与官方 API**：匿名路径会自动注册 `ttwid` 并探测 CDN 分辨率比例；配置 `douyin_cookie` 后切换到带 `a_bogus` 签名的官方 Web API，并在长文章详情 API 失败时尝试读取已登录 PC 页面。
+- **匿名与官方 API**：匿名路径会自动注册 `ttwid` 并探测 CDN 分辨率比例；配置 `douyin_cookie` 后优先使用带 `a_bogus` 签名的官方 Web API，被拒绝的作品（例如 Cookie 已过期）会改用匿名方式重试，并在长文章详情 API 失败时尝试读取已登录 PC 页面。
 - **口令与日常分享**：支持长文章 `/article/<id>`、`/share/article/<id>` 与无链接分享口令（包括 `ˇˇ…➝➝`、`##…##`、`%%…%%`、`$$…$$`、货币符号及希腊字母包裹格式，完整保留 token 中的 `_`、`+`、`/`、`=`、`-`，`activity_…` 也可直接识别）。口令经分享载体接口换取作品/文章/直播间 ID，过期或未知口令会明确提示。日常分享文案（如 `打开抖音，看看Ta的日常 …`）走同一作品解析流程；若 SSR 明确返回删除、私密或过滤原因，全部回退失败后会保留该提示。
-- **移动端回退与设备缓存**：`douyin_mobile: { "auto_register": true }` 仅在 Web/SSR 解析失败后延迟触发 AppLog 注册，并将设备 ID 及 `openudid`、`cdid`、`clientudid` 缓存至 `data/karta/douyin-device.json` 复用（并发共享注册请求，失败后冷却 60 秒；删除缓存文件重启或修改版本配置会重新注册）。也可显式提供同一安装实例的正整数 `device_id`、`install_id`（优先于自动注册）及可选 `openudid`、`cdid`、`clientudid`、`device_token`；设为 `null` 则关闭回退。
+- **移动端回退与设备缓存**：`douyin_mobile: { "auto_register": true }` 仅在 Web/SSR 解析失败后延迟触发 AppLog 注册，并将设备 ID 及 `openudid`、`cdid`、`clientudid` 缓存至 `data/karta/douyin-device.json` 复用（并发共享注册请求，失败后冷却 60 秒；已注册的设备连续三次被拒绝后会自动更换；删除缓存文件重启或修改版本配置会重新注册）。也可显式提供同一安装实例的正整数 `device_id`、`install_id`（优先于自动注册）及可选 `openudid`、`cdid`、`clientudid`、`device_token`；设为 `null` 则关闭回退。
 - **版本与签名**：默认 `version_code` / `update_version_code` 为 `400300`、`version_name` 为 `40.3.0`，覆盖时需同时设置三项。移动端请求由 Rust 原生计算 `X-Gorgon`、`X-Argus`、`X-Ladon`、`X-Helios` 与 `X-Khronos`，不依赖 Python，也不转发 Web Cookie；签名无法绕过私密或已失效内容。
 :::
 
@@ -54,18 +54,19 @@
 
 ## YouTube {#youtube}
 
-支持 `youtu.be/…`、`youtube.com/watch?v=…` 以及短视频 `youtube.com/shorts/…`；同时支持**纯音频触发词**：
+支持 `youtu.be/…`、`youtube.com/watch?v=…`（含 `m.` 与 `music.` 域名）、短视频 `youtube.com/shorts/…` 以及 `youtube.com/live/…`；同时支持**纯音频触发词**：
 
-- 发送 `ym <YouTube 链接>`（支持 `watch?v=`、`shorts/` 与 `youtu.be/`），通过 `yt-dlp` 仅提取并发送音频。
+- 发送 `ym <YouTube 链接>`（支持以上所有链接形式），通过 `yt-dlp` 仅提取并发送音频。
 
 **下载与凭据说明：**
 
-- **主路径（推荐）**：当系统存在 `yt-dlp`（位于 `PATH` 或通过 `ytdlp_path` 指定，且使用启用了 `ytdlp` 特性的构建）时，视频下载与 `ym` 音频提取均通过 `yt-dlp` 完成，并自动转发 `proxy` 与 `ytdlp_cookies_file`（Netscape 格式 Cookie 文件）。
-- **无 `yt-dlp` 回退**：若未安装 `yt-dlp`，解析器会回退到 YouTube oEmbed 接口仅获取标题与封面元数据；`config.json` 中的 `ytb_cookie` **仅用于这条 oEmbed 回退请求**。使用 `yt-dlp` 主路径需要登录态时，请配置 `ytdlp_cookies_file`。
+- **主路径（推荐）**：当系统存在 `yt-dlp`（位于 `PATH` 或通过 `ytdlp_path` 指定，且使用启用了 `ytdlp` 特性的构建）时，视频下载与 `ym` 音频提取均通过 `yt-dlp` 完成，并自动转发 `proxy` 与 `ytdlp_cookies_file`（Netscape 格式 Cookie 文件）。画质会选取不超过 `max_size` 的最佳版本。卡片先行发送，媒体随后发出；正在进行的直播仅发送卡片。
+- **遇到登录验证时**：`yt-dlp` 需要 [JavaScript 运行时](https://github.com/yt-dlp/yt-dlp/wiki/EJS)（Deno 2.3 或更高版本）才能获取全部格式。如果 YouTube 仍提示 “Sign in to confirm you're not a bot”，请配置 `ytdlp_cookies_file`。
+- **无 `yt-dlp` 回退**：若未安装 `yt-dlp` 或其执行失败，解析器会回退到 YouTube oEmbed 接口，仅获取标题与封面元数据；`config.json` 中的 `ytb_cookie` **仅用于这条 oEmbed 回退请求**，不填也能正常工作。使用 `yt-dlp` 主路径需要登录态时，请配置 `ytdlp_cookies_file`。
 
 ## TikTok {#tiktok}
 
-支持 `tiktok.com/@user/video/…` 以及 `vm.tiktok.com/…`、`vt.tiktok.com/…` 短链，无需 Cookie。元数据由内置解析器获取；在 `yt-dlp` 可用时，视频下载可调用 `yt-dlp` 作为回退并自动继承 `proxy` 与 `ytdlp_cookies_file`。
+支持视频 `tiktok.com/@user/video/…`、图集 `tiktok.com/@user/photo/…`（含配乐）以及指向两者的 `vm.tiktok.com/…`、`vt.tiktok.com/…`、`tiktok.com/t/…` 短链，无需 Cookie。下载视频时，`yt-dlp` 可用则优先使用，可获得更高分辨率，并自动继承 `proxy` 与 `ytdlp_cookies_file`；未安装或执行失败时，由内置解析器读取视频页面并直接下载。
 
 ## 微博 {#weibo}
 
@@ -83,7 +84,7 @@
 
 ## 快手 {#kuaishou}
 
-支持 `v.kuaishou.com/…`、`kuaishou.com/short-video/…` 以及 `v.m.chenzhongtech.com/fw/photo/…`，无需登录，开箱即用。
+支持 `v.kuaishou.com/…`、`kuaishou.com/short-video/…` 以及 `v.m.chenzhongtech.com/fw/photo/…` 的视频与图集，无需登录，开箱即用。
 
 ## 红果短剧 {#hongguo}
 
@@ -111,22 +112,22 @@
 
 ## AcFun {#acfun}
 
-支持 `acfun.cn/v/ac…`（含多分 P 如 `ac4626695_2`）及移动端 `m.acfun.cn/v/?ac=…` 链接，匿名即可解析。
+支持 `acfun.cn/v/ac…`（`ac4626695_2` 这样的链接会解析对应分 P）及移动端 `m.acfun.cn/v/?ac=…` 链接，匿名即可解析。多数视频以播放列表形式提供，需要 `ffmpeg` 才能合成文件。
 
 ## NGA {#nga}
 
-支持 `nga.178.com/read.php?tid=…`、`ngabbs.com/read.php?tid=…` 与 `bbs.nga.cn/read.php?tid=…`，匿名即可解析。
+支持 `nga.178.com/read.php?tid=…`、`ngabbs.com/read.php?tid=…` 与 `bbs.nga.cn/read.php?tid=…`，匿名即可解析。图片较多的帖子仅发送前 20 张。
 
 ## 小黑盒 {#xiaoheihe}
 
-支持社区分享链接（`xiaoheihe.cn/bbs/link/…`、`/bbs/app/api/web/share?link_id=…`）以及 PC / 主机 / 手机游戏详情页（`xiaoheihe.cn/game/…`）。匿名可用，也可按需在 `config.json` 中配置 `xhh_cookie`。
+支持社区分享链接（`xiaoheihe.cn/bbs/link/…`、`/bbs/app/api/web/share?link_id=…`）以及 PC / 主机 / 手机游戏详情页（`xiaoheihe.cn/game/…`）。匿名可用，也可按需在 `config.json` 中配置 `xhh_cookie`。图片较多的帖子仅发送前 20 张。
 
 ## Instagram {#instagram}
 
-支持帖子（`instagram.com/p/…`）、Reels（`/reel/…`、`/reels/…`）与快拍（Stories）。
+支持帖子（`instagram.com/p/…`、`/tv/…`）、Reels（`/reel/…`、`/reels/…`）、分享链接（`instagram.com/share/…`）、快拍（Stories）与精选快拍（`/stories/highlights/…`）；帖子与 Reels 链接也可带用户名前缀。
 
 - **匿名可用**：公开帖子与 Reels 可通过 REST / embed 端点匿名解析。
-- **配置 `instagram_cookie`**：启用 GraphQL API 并解锁 Stories 解析。
+- **配置 `instagram_cookie`**：使用登录态 API，并解锁快拍与精选快拍（最多前 20 条）解析。
 
 ## V2EX {#v2ex}
 

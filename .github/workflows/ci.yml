@@ -19,13 +19,17 @@ on:
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - ".github/workflows/docs.yml"
+  # Releases run the same checks before anything is published.
+  workflow_call:
 
 permissions:
   contents: read
 
 # A newer push to the same branch or PR supersedes the running checks.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Not `github.workflow`: in a called workflow that is the caller's name, and
+  # the checks would share a group with the release waiting for them.
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -65,7 +69,7 @@ jobs:
       - uses: ./.github/actions/setup-build-deps
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
       - name: Clippy (default features)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy (all features)
@@ -86,7 +90,7 @@ jobs:
           ffmpeg: "true"
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest,mold
@@ -108,7 +112,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # PRs already get clippy and tests, so only pushed branches build release.
-    if: github.event_name == 'push'
+    # Tags are built by the release workflow itself.
+    if: github.event_name == 'push' && github.ref_type == 'branch'
     env:
       # Exercise optimized builds without the production LTO/linking cost.
       # Tagged releases still use the settings in Cargo.toml.
@@ -121,7 +126,7 @@ jobs:
       - uses: ./.github/actions/setup-build-deps
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: mold

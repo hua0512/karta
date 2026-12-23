@@ -14,6 +14,8 @@ For platforms that accept a web cookie, log into the platform's web site in your
 - **Built-in triggers:**
   - **Audio-only:** `bm BV1xx411c7mD` or `bm BV1xx411c7mD 2` (optional page number)
   - **Multi-part videos:** `BV1xx411c7mD 2`, `BV1xx411c7mD?p=2`, `av170001 3`, or `av170001?p=3`
+- **Image limit:** dynamics and opus posts send their first 20 images; the card tells how many there are.
+- **Ignored on purpose:** text that looks like a `BV…` or `av…` id inside another site's link.
 - **What auth unlocks:** Higher video/audio quality tiers (above 1080p requires a VIP account) and member-only content.
 
 Two ways to log in:
@@ -38,9 +40,9 @@ Minimal config for the optional mobile fallback:
 ```
 
 ::: details Technical notes & fallback behavior
-- **Anonymous web path:** Registers an anonymous `ttwid` and probes CDN ratios. With `douyin_cookie`, requests switch to the official web API with `a_bogus` signing.
+- **Anonymous web path:** Registers an anonymous `ttwid` and probes CDN ratios. With `douyin_cookie`, requests use the official web API with `a_bogus` signing first; posts it refuses, for example because the cookie has expired, are retried anonymously.
 - **Share tokens & long articles:** Tokens wrapped in doubled decorations (including `##…##`, `%%…%%`, `$$…$$`, currency/Greek wrappers, and `activity_…` commands) resolve via the share-carrier endpoint. Long articles render with header poster, flattened text, inline images in document order, reading time, and stats. Expired or unknown tokens are reported explicitly, and SSR deletion/privacy reasons are preserved if all detail routes fail.
-- **Signed Android fallback (`douyin_mobile`):** When `"auto_register": true` is set, registration runs lazily after web/SSR retrieval fails and caches the server-issued identity (`openudid`, `cdid`, `clientudid`) in `data/karta/douyin-device.json` with a 60-second failure cooldown. You can also supply an explicit numeric `device_id` / `install_id` pair (and optional `openudid`, `cdid`, `clientudid`, `device_token`). The default profile uses `version_code` / `update_version_code` `400300` and `version_name` `40.3.0` (override all three together). Signing runs natively in Rust (`X-Gorgon`, `X-Argus`, `X-Ladon`, `X-Helios`, `X-Khronos`) without Python or web cookies; it cannot unlock private or expired works.
+- **Signed Android fallback (`douyin_mobile`):** When `"auto_register": true` is set, registration runs lazily after web/SSR retrieval fails and caches the server-issued identity (`openudid`, `cdid`, `clientudid`) in `data/karta/douyin-device.json` with a 60-second failure cooldown. A registered device that Douyin refuses three times in a row is replaced by a new one. You can also supply an explicit numeric `device_id` / `install_id` pair (and optional `openudid`, `cdid`, `clientudid`, `device_token`). The default profile uses `version_code` / `update_version_code` `400300` and `version_name` `40.3.0` (override all three together). Signing runs natively in Rust (`X-Gorgon`, `X-Argus`, `X-Ladon`, `X-Helios`, `X-Khronos`) without Python or web cookies; it cannot unlock private or expired works.
 :::
 
 ## Twitter/X {#twitter}
@@ -50,16 +52,17 @@ Minimal config for the optional mobile fallback:
 
 ## YouTube {#youtube}
 
-- **Works out of the box:** `youtube.com/watch?v=…`, `youtu.be/…`, and `youtube.com/shorts/…`.
+- **Works out of the box:** `youtube.com/watch?v=…` (also `m.` and `music.`), `youtu.be/…`, `youtube.com/shorts/…`, and `youtube.com/live/…`.
 - **Built-in triggers:**
   - **Audio-only:** `ym <url>` (e.g. `ym https://youtu.be/dQw4w9WgXcQ` or `ym https://youtube.com/shorts/…`) — requires `yt-dlp`.
-- **Primary path (`yt-dlp`):** When built with the `ytdlp` feature and `yt-dlp` is available on `PATH` or `ytdlp_path`, Karta uses `yt-dlp` for full metadata and video/audio downloads, forwarding `ytdlp_cookies_file` and `proxy`.
-- **Fallback path (oEmbed):** When `yt-dlp` is unavailable, Karta falls back to YouTube's oEmbed endpoint (title, channel, thumbnail only). `ytb_cookie` is **only** sent on this oEmbed fallback — for authenticated `yt-dlp` downloads, configure `ytdlp_cookies_file` instead.
+- **Primary path (`yt-dlp`):** When built with the `ytdlp` feature and `yt-dlp` is available on `PATH` or `ytdlp_path`, Karta uses `yt-dlp` for full metadata and video/audio downloads, forwarding `ytdlp_cookies_file` and `proxy`. It picks the best quality that fits into `max_size`. The card is sent first and the media follows; running live streams get the card only.
+- **When YouTube asks to sign in:** `yt-dlp` needs a [JavaScript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS) (Deno 2.3 or newer) to see all formats. If YouTube still answers "Sign in to confirm you're not a bot", set `ytdlp_cookies_file`.
+- **Fallback path (oEmbed):** When `yt-dlp` is missing or fails, Karta falls back to YouTube's oEmbed endpoint (title, channel, thumbnail only). `ytb_cookie` is **only** sent on this fallback, which works without it — for authenticated `yt-dlp` downloads, configure `ytdlp_cookies_file` instead.
 
 ## TikTok {#tiktok}
 
-- **Works out of the box:** `tiktok.com/@user/video/…` and short links (`vm.tiktok.com/…`, `vt.tiktok.com/…`).
-- **Downloads:** Parses metadata directly and uses `yt-dlp` as a download fallback when available (`ytdlp_cookies_file` and `proxy` are forwarded).
+- **Works out of the box:** Videos (`tiktok.com/@user/video/…`), photo posts with their music (`tiktok.com/@user/photo/…`), and short links to either (`vm.tiktok.com/…`, `vt.tiktok.com/…`, `tiktok.com/t/…`).
+- **Downloads:** For videos, uses `yt-dlp` when available, which offers higher resolutions (`ytdlp_cookies_file` and `proxy` are forwarded). Without it, or when it fails, Karta reads the video page itself and downloads from there.
 - **Auth:** None required.
 
 ## Weibo {#weibo}
@@ -74,7 +77,7 @@ Minimal config for the optional mobile fallback:
 
 ## Kuaishou {#kuaishou}
 
-- **Works out of the box:** `v.kuaishou.com/…`, `kuaishou.com/short-video/…`, and `v.m.chenzhongtech.com/fw/photo/…`.
+- **Works out of the box:** Videos and image posts from `v.kuaishou.com/…`, `kuaishou.com/short-video/…`, and `v.m.chenzhongtech.com/fw/photo/…`.
 - **Auth:** None required.
 
 ## Hongguo {#hongguo}
@@ -99,23 +102,23 @@ Motion-comic videos come from ByteDance's reading app `multi_video_model` API (`
 
 ## AcFun {#acfun}
 
-- **Works out of the box:** `acfun.cn/v/ac…` and mobile links (`m.acfun.cn/v/?ac=…`).
+- **Works out of the box:** `acfun.cn/v/ac…`, single parts of a video (`acfun.cn/v/ac4626695_2`), and mobile links (`m.acfun.cn/v/?ac=…`). Most videos are streamed as playlists, which need `ffmpeg` to become a file.
 - **Auth:** None required.
 
 ## NGA {#nga}
 
-- **Works out of the box:** Thread links on `nga.178.com`, `ngabbs.com`, and `bbs.nga.cn` (`/read.php?tid=…`).
+- **Works out of the box:** Thread links on `nga.178.com`, `ngabbs.com`, and `bbs.nga.cn` (`/read.php?tid=…`). Posts with many images send the first 20.
 - **Auth:** None required.
 
 ## Xiaoheihe {#xiaoheihe}
 
-- **Works out of the box:** BBS posts (`xiaoheihe.cn/bbs/link/…`, share URLs with `link_id=…`) and PC/console/mobile game pages (`xiaoheihe.cn/game/…`).
+- **Works out of the box:** BBS posts (`xiaoheihe.cn/bbs/link/…`, share URLs with `link_id=…`) and PC/console/mobile game pages (`xiaoheihe.cn/game/…`). Posts with many images send the first 20.
 - **Auth (optional):** Set `xhh_cookie` in `config.json` if you want requests sent with your web session cookie.
 
 ## Instagram {#instagram}
 
-- **Works out of the box:** Public posts and reels (`instagram.com/p/…`, `/reel/…`, `/reels/…`) parse anonymously.
-- **What auth unlocks:** Set `instagram_cookie` in `config.json` to enable the GraphQL API and Instagram Stories.
+- **Works out of the box:** Public posts and reels (`instagram.com/p/…`, `/reel/…`, `/reels/…`, `/tv/…`, also with a username in front) and share links (`instagram.com/share/…`) parse anonymously.
+- **What auth unlocks:** Set `instagram_cookie` in `config.json` to use the logged-in API, Stories (`/stories/<user>/<id>`), and highlights (`/stories/highlights/<id>`, first 20 items).
 
 ## V2EX {#v2ex}
 

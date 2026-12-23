@@ -1,19 +1,16 @@
 use karta_core::Platform;
-use karta_core::data::{Author, Content, ImageContent, ParseResult, VideoContent};
-use karta_core::error::{ParserError, Result};
+use karta_core::data::{AudioContent, Author, Content, ImageContent, ParseResult, VideoContent};
 
 const DEFAULT_AUTHOR: &str = "TikTok User";
 
 pub(super) fn build_from_sigi_state(
     data: &serde_json::Value,
-    video_id: &str,
+    post_id: &str,
     url: &str,
-) -> Result<ParseResult> {
-    let item = data
-        .pointer(&format!("/ItemModule/{video_id}"))
-        .ok_or_else(|| ParserError::ContentNotFound("Video data not found".to_string()))?;
+) -> Option<ParseResult> {
+    let item = data.pointer(&format!("/ItemModule/{post_id}"))?;
 
-    Ok(build_item_result(
+    Some(build_item_result(
         item,
         url,
         &[
@@ -28,12 +25,13 @@ pub(super) fn build_from_sigi_state(
 pub(super) fn build_from_universal_data(
     data: &serde_json::Value,
     url: &str,
-) -> Result<ParseResult> {
-    let item = data
-        .pointer("/__DEFAULT_SCOPE__/webapp.video-detail/itemInfo/itemStruct")
-        .ok_or_else(|| ParserError::ContentNotFound("Video data not found".to_string()))?;
+) -> Option<ParseResult> {
+    // Desktop and mobile pages keep the same item under different keys.
+    let item = ["webapp.video-detail", "webapp.reflow.video.detail"]
+        .iter()
+        .find_map(|page| data.pointer(&format!("/__DEFAULT_SCOPE__/{page}/itemInfo/itemStruct")))?;
 
-    Ok(build_item_result(
+    Some(build_item_result(
         item,
         url,
         &[&["author", "nickname"], &["nickname"]],
@@ -56,8 +54,16 @@ fn build_item_result(
         .with_url(url)
         .with_contents(collect_contents(item));
 
-    if let Some(desc) = string_field(item, "desc") {
-        result = result.with_title(desc);
+    // Only photo posts can have a title besides the caption.
+    let title = item
+        .get("imagePost")
+        .and_then(|post| string_field(post, "title"));
+    let caption = string_field(item, "desc");
+    if let Some(heading) = title.or(caption) {
+        result = result.with_title(heading);
+    }
+    if let Some(caption) = caption.filter(|_| title.is_some()) {
+        result = result.with_text(caption);
     }
 
     if let Some(timestamp) = integer_field(item, "createTime") {
@@ -83,24 +89,67 @@ fn author_from_item(
 }
 
 fn collect_contents(item: &serde_json::Value) -> Vec<Content> {
-    let mut contents = Vec::new();
-
-    if let Some(video) = item.get("video")
-        && let Some(content) = content_from_video(video)
-    {
-        contents.push(content);
+    // Photo posts have a `video` as well, but with nothing except a cover.
+    let mut contents = photos(item);
+    if contents.is_empty() {
+        contents.extend(item.get("video").and_then(content_from_video));
+    } else {
+        contents.extend(item.get("music").and_then(content_from_music));
     }
-
     contents
 }
 
-fn content_from_video(video: &serde_json::Value) -> Option<Content> {
-    let video_url = string_field(video, "downloadAddr").or_else(|| string_field(video, "playAddr"));
-    let cover = string_field(video, "cover").or_else(|| string_field(video, "originCover"));
-    let duration = integer_field(video, "duration").map(|duration| duration as u64);
+fn photos(item: &serde_json::Value) -> Vec<Content> {
+    let images = item
+        .pointer("/imagePost/images")
+        .and_then(|images| images.as_array());
+    images
+        .into_iter()
+        .flatten()
+        .filter_map(|image| {
+            // The same picture on several hosts
+            let urls: Vec<String> = image
+                .pointer("/imageURL/urlList")?
+                .as_array()?
+                .iter()
+                .filter_map(|url| url.as_str())
+                .filter(|url| !url.is_empty())
+                .map(str::to_string)
+                .collect();
+            (!urls.is_empty())
+                .then(|| Content::Image(ImageContent::new().with_url_candidates(urls)))
+        })
+        .collect()
+}
 
-    if let Some(video_url) = video_url {
-        let mut video = VideoContent::new().with_url(video_url);
+/// The music that plays along with the photos.
+fn content_from_music(music: &serde_json::Value) -> Option<Content> {
+    let mut audio = AudioContent::new().with_url(string_field(music, "playUrl")?);
+    if let Some(title) = string_field(music, "title") {
+        audio = audio.with_title(title);
+    }
+    if let Some(artist) = string_field(music, "authorName") {
+        audio = audio.with_artist(artist);
+    }
+    if let Some(duration) =
+        integer_field(music, "duration").and_then(|secs| u64::try_from(secs).ok())
+    {
+        audio = audio.with_duration(duration);
+    }
+    Some(Content::Audio(audio))
+}
+
+fn content_from_video(video: &serde_json::Value) -> Option<Content> {
+    let video_urls: Vec<String> = ["downloadAddr", "playAddr"]
+        .iter()
+        .filter_map(|key| string_field(video, key))
+        .map(str::to_string)
+        .collect();
+    let cover = string_field(video, "cover").or_else(|| string_field(video, "originCover"));
+    let duration = integer_field(video, "duration").and_then(|secs| u64::try_from(secs).ok());
+
+    if !video_urls.is_empty() {
+        let mut video = VideoContent::new().with_url_candidates(video_urls);
         if let Some(cover) = cover {
             video = video.with_cover(cover);
         }

@@ -73,6 +73,9 @@ impl<K: Clone + Eq + Hash, V: Clone> LimitedSizeMap<K, V> {
 
     /// [`Self::insert`] at a given instant; tests drive the TTL clock with it.
     fn insert_at(&mut self, key: K, value: V, now: Instant) {
+        if self.capacity == 0 {
+            return;
+        }
         let entry = Entry {
             value,
             created: now,
@@ -260,44 +263,70 @@ impl FileCache {
         if path.exists() { Some(path) } else { None }
     }
 
-    /// Clean up old cache files (older than max_age_days).
-    ///
-    /// Subdirectories are skipped and a failed removal only logs a warning:
-    /// one bad entry must never abort the whole sweep, or the cache would
-    /// grow unbounded from that day on.
-    pub fn cleanup(&self, max_age_days: u64) -> std::io::Result<usize> {
-        let max_age = std::time::Duration::from_secs(max_age_days * 24 * 60 * 60);
-        let now = std::time::SystemTime::now();
-        let mut removed = 0;
-
-        for entry in std::fs::read_dir(&self.cache_dir)? {
-            let entry = entry?;
-            let Ok(metadata) = entry.metadata() else {
-                // Entry vanished between read_dir and stat; nothing to clean.
-                continue;
-            };
-
-            // Only plain files are cache entries; remove_file on a directory
-            // would fail (and stale directories are not ours to delete).
-            if !metadata.is_file() {
-                continue;
-            }
-
-            if let Ok(modified) = metadata.modified()
-                && let Ok(age) = now.duration_since(modified)
-                && age > max_age
-            {
-                match std::fs::remove_file(entry.path()) {
-                    Ok(()) => removed += 1,
-                    Err(e) => {
-                        tracing::warn!("Failed to remove stale cache file {:?}: {e}", entry.path());
-                    }
-                }
-            }
-        }
-
-        Ok(removed)
+    /// Delete files older than `max_age`, then the oldest remaining ones
+    /// until the cache fits in `max_bytes` (0 = no size limit).
+    pub fn cleanup(&self, max_age: Duration, max_bytes: u64) -> std::io::Result<usize> {
+        sweep_dirs(&[&self.cache_dir], max_age, max_bytes)
     }
+}
+
+/// Files this young are never deleted to save space: they may still be
+/// downloading, or on their way to the chat client that reads them.
+const MIN_EVICTION_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Delete the files in `dirs` that are older than `max_age`, then the oldest
+/// remaining ones until all of them together fit in `max_bytes` (0 = no
+/// limit). Returns how many were deleted; a missing directory counts as empty.
+///
+/// Subdirectories are skipped and a failed removal only logs a warning: one
+/// bad entry must never abort the whole sweep, or the directory would grow
+/// unbounded from that day on.
+pub fn sweep_dirs(
+    dirs: &[&std::path::Path],
+    max_age: Duration,
+    max_bytes: u64,
+) -> std::io::Result<usize> {
+    let mut entries = Vec::new();
+    for dir in dirs {
+        match std::fs::read_dir(dir) {
+            Ok(dir) => entries.extend(dir.flatten()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let now = std::time::SystemTime::now();
+    // An entry that vanished between listing and stat needs no cleaning.
+    let mut files: Vec<_> = entries
+        .into_iter()
+        .filter_map(|entry| Some((entry.path(), entry.metadata().ok()?)))
+        .filter(|(_, metadata)| metadata.is_file())
+        .map(|(path, metadata)| {
+            let age = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .unwrap_or_default();
+            (age, metadata.len(), path)
+        })
+        .collect();
+    files.sort_by_key(|(age, ..)| std::cmp::Reverse(*age));
+
+    let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
+    let mut removed = 0;
+    for (age, size, path) in files {
+        let over_limit = max_bytes > 0 && total > max_bytes && age >= MIN_EVICTION_AGE;
+        if age <= max_age && !over_limit {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                removed += 1;
+                total -= size;
+            }
+            Err(e) => tracing::warn!("Failed to remove stale cache file {path:?}: {e}"),
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -361,13 +390,57 @@ mod tests {
         std::fs::create_dir(&subdir).unwrap();
         write_stale(&subdir.join("1f600.png"));
 
-        let removed = cache.cleanup(1).unwrap();
+        let removed = cache.cleanup(Duration::from_secs(24 * 60 * 60), 0).unwrap();
         assert_eq!(removed, 1);
         assert!(!stale_file.exists());
         assert!(fresh_file.exists());
         assert!(subdir.exists(), "subdirectory must survive cleanup");
         assert!(subdir.join("1f600.png").exists());
     }
+
+    #[test]
+    fn cleanup_evicts_the_oldest_files_beyond_the_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(dir.path().to_path_buf()).unwrap();
+        for (name, age_hours) in [("a", 5), ("b", 4), ("c", 3), ("new1", 0), ("new2", 0)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [0; 10]).unwrap();
+            let modified = std::time::SystemTime::now() - Duration::from_secs(age_hours * 3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        let week = Duration::from_secs(7 * 24 * 60 * 60);
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+
+        assert_eq!(cache.cleanup(week, 0).unwrap(), 0);
+        assert_eq!(cache.cleanup(week, 35).unwrap(), 2);
+        assert_eq!(names(), ["c", "new1", "new2"]);
+        // Recent files may still be in use, so they outlive the limit.
+        assert_eq!(cache.cleanup(week, 1).unwrap(), 1);
+        assert_eq!(names(), ["new1", "new2"]);
+
+        let missing = dir.path().join("missing");
+        assert_eq!(sweep_dirs(&[&missing], week, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn zero_capacity_stores_nothing() {
+        let mut map = Map::new(0);
+        map.insert("a", 1);
+        assert!(map.is_empty());
+    }
+
     #[test]
     fn test_get_path_sanitizes_extension() {
         let dir = tempfile::tempdir().unwrap();

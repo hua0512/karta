@@ -1,41 +1,32 @@
 use std::path::{Path, PathBuf};
 
-use crate::cache::cache_key;
-use crate::data::ParseResult;
-use crate::error::RenderResult;
+use sha2::{Digest, Sha256};
 
-/// Build the cache-key input for a rendered card.
+use crate::config::{Config, atomic_write};
+use crate::error::{RenderError, RenderResult};
+
+/// Save a rendered card to the cache directory.
 ///
-/// The URL uniquely identifies a post; URL-less results (e.g. `append_url`
-/// off) fall back to a platform + title + timestamp composite so concurrent
-/// renders of different posts can never overwrite each other's PNG.
-fn card_key_input(result: &ParseResult) -> String {
-    match &result.url {
-        Some(url) => url.clone(),
-        None => format!(
-            "{}|{}|{}",
-            result.platform.slug(),
-            result.title.as_deref().unwrap_or(""),
-            result.timestamp.unwrap_or_default(),
-        ),
-    }
-}
+/// The name is a hash of the image itself, so two different cards can never
+/// share a file, and rendering the same card again reuses it.
+pub(crate) async fn save_png_to_cache(data: Vec<u8>, data_path: &Path) -> RenderResult<PathBuf> {
+    let cache_dir = Config::cache_dir(data_path);
+    tokio::task::spawn_blocking(move || {
+        let digest = Sha256::digest(&data);
+        let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let path = cache_dir.join(format!("{name}_card.png"));
 
-/// Save rendered PNG to the cache directory.
-pub(crate) async fn save_png_to_cache(
-    data: &[u8],
-    result: &ParseResult,
-    data_path: &Path,
-) -> RenderResult<PathBuf> {
-    let cache_key = cache_key(&card_key_input(result));
-    let cache_dir = crate::config::Config::cache_dir(data_path);
-    let output_path = cache_dir.join(format!("{cache_key}_card.png"));
+        // Written to a file of its own first: another task may be saving or
+        // sending the same card right now.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staged = cache_dir.join(format!("{name}_card.{unique}.part"));
 
-    if let Some(parent) = output_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-
-    tokio::fs::write(&output_path, data).await?;
-
-    Ok(output_path)
+        std::fs::create_dir_all(&cache_dir)?;
+        atomic_write(&staged, &data)?;
+        std::fs::rename(&staged, &path)?;
+        Ok(path)
+    })
+    .await
+    .map_err(|e| RenderError::Other(e.to_string()))?
 }

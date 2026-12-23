@@ -160,3 +160,70 @@ async fn non_ok_api_status_is_an_api_error() {
     );
     fake.assert_no_unmatched();
 }
+
+#[tokio::test]
+async fn only_a_price_of_zero_is_free() {
+    let cases = [
+        (json!(null), None),
+        (json!("待公布"), None),
+        (json!(0), Some("免费")),
+        (json!(58.0), Some("¥58")),
+        (json!("58"), Some("¥58")),
+    ];
+
+    for (current, expected) in cases {
+        let fake = FakeUpstream::start().await;
+        let mut game = FIXTURES.read_json("xiaoheihe_game_info.json");
+        game["result"]["price"]["current"] = current.clone();
+        fake.route("api.xiaoheihe.cn", "GET", "/game/get_game_detail")
+            .reply(Reply::ok().json(&game));
+        let (_app, engine) = TempApp::with_platforms(&fake, config());
+
+        let result = engine
+            .parse("https://www.xiaoheihe.cn/game/pc/730")
+            .await
+            .unwrap()
+            .expect("xiaoheihe game link matches");
+
+        assert_eq!(
+            result.extra.get("价格").map(String::as_str),
+            expected,
+            "{current}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn long_posts_keep_all_text_but_only_the_first_images() {
+    let fake = FakeUpstream::start().await;
+    let mut body: Vec<_> = (1..=25)
+        .map(|n| json!({ "type": "img", "url": format!("https://imgheybox.max-c.com/{n}.png") }))
+        .collect();
+    body.push(json!({ "type": "text", "text": "结尾" }));
+    fake.route("api.xiaoheihe.cn", "GET", "/bbs/app/link/tree")
+        .reply(Reply::ok().json(&json!({
+            "status": "ok",
+            "result": { "link": {
+                "title": "图集",
+                "text": serde_json::to_string(&body).unwrap(),
+            } }
+        })));
+    let (_app, engine) = TempApp::with_platforms(&fake, config());
+
+    let result = engine
+        .parse("https://www.xiaoheihe.cn/bbs/link/170000001")
+        .await
+        .unwrap()
+        .expect("xiaoheihe bbs link matches");
+
+    assert_eq!(result.images().len(), 20);
+    assert!(
+        matches!(result.contents.last(), Some(Content::Text(text)) if text == "结尾"),
+        "{:?}",
+        result.contents.last()
+    );
+    assert_eq!(
+        result.extra.get("图片").map(String::as_str),
+        Some("图片过多，仅附前 20 张（共 25 张）")
+    );
+}

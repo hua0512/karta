@@ -52,6 +52,41 @@ fn media_segment(outputs: &[RenderOutput]) -> &karta_core::MessageSegment {
 }
 
 #[tokio::test]
+async fn encrypted_video_is_fetched_from_its_backup_url() {
+    let fake = FakeUpstream::start().await;
+    let main = fake
+        .route(CDN, "GET", "/main.mp4")
+        .reply(Reply::status(403));
+    let backup = fake
+        .route("backup.example", "GET", "/backup.mp4")
+        .reply(Reply::ok().body(b"encrypted".to_vec()));
+    let tools = tempfile::tempdir().unwrap();
+    let ffmpeg = FakeTool::new()
+        .writes(OutputArg::Last, "decrypted")
+        .install(tools.path(), "ffmpeg");
+    let app = app_with_ffmpeg(&ffmpeg, json!({}));
+    let engine = app.engine(fake.downloader(app.config(), app.data_path()), vec![]);
+
+    let video = VideoContent::new()
+        .with_url_candidates(vec![
+            stream_url("/main.mp4"),
+            "https://backup.example/backup.mp4".to_string(),
+        ])
+        .with_decryption_key("00112233445566778899aabbccddeeff");
+    let result = ParseResult::new(Platform::Hongguo)
+        .with_title("t")
+        .with_content(Content::Video(video));
+    let outputs = engine.render(&result).await.unwrap();
+
+    let segment = media_segment(&outputs);
+    assert_eq!(segment.segment_type, SegmentType::Video);
+    let path = segment.file_path.as_ref().unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "decrypted");
+    assert!(main.hits() >= 1);
+    assert_eq!(backup.hits(), 1);
+}
+
+#[tokio::test]
 async fn merged_dash_streams_are_sent_as_one_video() {
     let fake = FakeUpstream::start().await;
     serve_streams(&fake, b"video".to_vec(), b"audio".to_vec());
@@ -95,6 +130,8 @@ async fn failed_merge_degrades_to_the_cover_and_leaves_no_partial_file() {
         .install(tools.path(), "ffmpeg");
     let app = app_with_ffmpeg(&ffmpeg, json!({}));
     let cover = "https://i0.hdslb.com/cover.jpg";
+    fake.route("i0.hdslb.com", "GET", "/cover.jpg")
+        .reply(Reply::ok().body("cover"));
     let result = ParseResult::new(Platform::Bilibili).with_content(Content::Video(
         VideoContent::new()
             .with_streams(stream_url("/v.m4s"), stream_url("/a.m4s"))
@@ -105,11 +142,17 @@ async fn failed_merge_degrades_to_the_cover_and_leaves_no_partial_file() {
 
     let outputs = engine.render(&result).await.unwrap();
 
-    let segment = media_segment(&outputs);
-    assert_eq!(segment.segment_type, SegmentType::Image);
-    assert_eq!(segment.url.as_deref(), Some(cover));
-    // Only the two downloaded inputs remain: no merged file, no `.part`.
-    assert_eq!(app.cache_entries().len(), 2);
+    // The cover stands in for the video, and a notice says it is missing.
+    let [_, shown, notice] = outputs.as_slice() else {
+        panic!("expected text, cover and notice: {outputs:?}");
+    };
+    let shown = &shown.messages()[0].segments[0];
+    assert_eq!(shown.segment_type, SegmentType::Image);
+    let shown = shown.file_path.as_ref().expect("a downloaded cover");
+    assert_eq!(std::fs::read(shown).unwrap(), b"cover");
+    assert!(notice.messages()[0].segments[0].is_failure_notice);
+    // Only the three downloads remain: no merged file, no `.part`.
+    assert_eq!(app.cache_entries().len(), 3);
 
     let error = downloader
         .download_and_merge(&stream_url("/v.m4s"), &stream_url("/a.m4s"), None)

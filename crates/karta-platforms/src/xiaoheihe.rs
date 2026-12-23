@@ -63,10 +63,7 @@ impl XiaoheiheParser {
             .send()
             .await?;
 
-        http::check_status(&response)?;
-
-        let data: serde_json::Value = response.json().await?;
-        tracing::debug!("Xiaoheihe BBS API response: {}", data);
+        let data: serde_json::Value = http::checked_json(response).await?;
         ensure_api_ok(&data)?;
 
         let link = data
@@ -90,9 +87,7 @@ impl XiaoheiheParser {
             .send()
             .await?;
 
-        http::check_status(&response)?;
-
-        let data: serde_json::Value = response.json().await?;
+        let data: serde_json::Value = http::checked_json(response).await?;
         ensure_api_ok(&data)?;
 
         let game = data

@@ -39,7 +39,10 @@ async fn short_link_on_access_page_recovers_the_note_from_redirect_path() {
         let explore = fake
             .route("www.xiaohongshu.com", "GET", &format!("/explore/{NOTE_ID}"))
             .reply(FIXTURES.html("xiaohongshu/explore_note.html"));
-        let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
+        let (_app, engine) = TempApp::with_platforms(
+            &fake,
+            json!({ "download_media": false, "xhs_cookie": "web_session=abc" }),
+        );
 
         let result = engine
             .parse("分享笔记 http://xhslink.com/a/AbCd1234，复制本条信息")
@@ -75,9 +78,20 @@ async fn short_link_on_access_page_recovers_the_note_from_redirect_path() {
         assert_eq!(result.extra.get("点赞").map(String::as_str), Some("1024"));
         assert_eq!(result.extra.get("IP属地").map(String::as_str), Some("浙江"));
 
-        assert_mobile(&short.last_request());
+        assert_eq!(
+            result.url,
+            Some(format!(
+                "https://www.xiaohongshu.com/explore/{NOTE_ID}?xsec_token=ABtok%3D&xsec_source=app_share"
+            ))
+        );
+
+        let request = short.last_request();
+        assert_mobile(&request);
+        // The login cookie stays off the short-link host.
+        assert_eq!(request.header("cookie"), None);
         assert_eq!(access.hits(), 1, "{access_path}");
         let request = explore.last_request();
+        assert_eq!(request.header("cookie"), Some("web_session=abc"));
         assert_eq!(
             request.query.as_deref(),
             Some("xsec_token=ABtok%3D&xsec_source=app_share"),
@@ -203,45 +217,84 @@ async fn explore_page_without_note_state_falls_back_to_the_discovery_page() {
 
 #[tokio::test]
 async fn short_link_landing_on_discovery_reuses_prefetched_html_when_explore_fails() {
-    let fake = FakeUpstream::start().await;
-    let discovery_url = format!(
-        "https://www.xiaohongshu.com/discovery/item/{NOTE_ID}?xsec_token=T1&xsec_source=app_share"
-    );
-    let short = fake
-        .route("xhslink.cn", "GET", "/o/AbCd1234")
-        .reply(Reply::redirect(&discovery_url));
-    let discovery = fake
-        .route(
+    // The international site answers for the same notes.
+    for (site, explore_reply) in [
+        (
             "www.xiaohongshu.com",
-            "GET",
-            &format!("/discovery/item/{NOTE_ID}"),
-        )
-        .reply(FIXTURES.html("xiaohongshu/discovery_note.html"));
-    let explore = fake
-        .route("www.xiaohongshu.com", "GET", &format!("/explore/{NOTE_ID}"))
-        .reply(Reply::redirect("https://www.xiaohongshu.com/login"));
-    let login = fake.route("www.xiaohongshu.com", "GET", "/login").reply(
-        Reply::ok()
-            .content_type("text/html")
-            .body("<html>login</html>"),
-    );
-    let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
+            Reply::redirect("https://www.xiaohongshu.com/login"),
+        ),
+        ("www.rednote.com", Reply::status(404)),
+        ("www.xiaohongshu.com", Reply::hang()),
+    ] {
+        let fake = FakeUpstream::start().await;
+        let short = fake
+            .route("xhslink.cn", "GET", "/o/AbCd1234")
+            .reply(Reply::redirect(&format!(
+                "https://{site}/discovery/item/{NOTE_ID}?xsec_token=T1&xsec_source=app_share&share_id=u1"
+            )));
+        let discovery = fake
+            .route(site, "GET", &format!("/discovery/item/{NOTE_ID}"))
+            .reply(FIXTURES.html("xiaohongshu/discovery_note.html"));
+        let explore = fake
+            .route("www.xiaohongshu.com", "GET", &format!("/explore/{NOTE_ID}"))
+            .reply(explore_reply);
+        fake.route("www.xiaohongshu.com", "GET", "/login").reply(
+            Reply::ok()
+                .content_type("text/html")
+                .body("<html>login</html>"),
+        );
+        let (_app, engine) = TempApp::with_platforms(
+            &fake,
+            json!({ "download_media": false, "parse_timeout": 4 }),
+        );
 
-    let result = engine
-        .parse("看这篇 https://xhslink.cn/o/AbCd1234 存下口令")
-        .await
-        .unwrap()
-        .expect("xhs short link matches");
+        let result = engine
+            .parse("看这篇 https://xhslink.cn/o/AbCd1234 存下口令")
+            .await
+            .unwrap()
+            .expect("xhs short link matches");
 
-    assert_eq!(result.platform, Platform::Xiaohongshu);
-    assert_eq!(result.title.as_deref(), Some("山间日出延时"));
-    assert_eq!(short.hits(), 1);
-    assert_eq!(explore.hits(), 1);
-    assert_eq!(login.hits(), 1);
-    assert_eq!(
-        discovery.hits(),
-        1,
-        "discovery page fetched by the short-link redirect must be reused"
-    );
-    fake.assert_no_unmatched();
+        assert_eq!(result.platform, Platform::Xiaohongshu);
+        assert_eq!(result.title.as_deref(), Some("山间日出延时"));
+        // The link opens the note but does not name who shared it.
+        assert_eq!(
+            result.url,
+            Some(format!(
+                "https://www.xiaohongshu.com/explore/{NOTE_ID}?xsec_token=T1&xsec_source=app_share"
+            ))
+        );
+        assert_eq!(short.hits(), 1);
+        assert_eq!(explore.hits(), 1);
+        assert_eq!(
+            discovery.hits(),
+            1,
+            "discovery page fetched by the short-link redirect must be reused"
+        );
+        fake.assert_no_unmatched();
+    }
+}
+
+#[tokio::test]
+async fn short_link_leaving_the_site_is_rejected() {
+    for target in [
+        format!("https://example.com/discovery/item/{NOTE_ID}"),
+        format!("https://example.com/?u=xiaohongshu.com/discovery/item/{NOTE_ID}"),
+        format!("https://notxiaohongshu.com/discovery/item/{NOTE_ID}"),
+    ] {
+        let fake = FakeUpstream::start().await;
+        fake.route("xhslink.com", "GET", "/a/AbCd1234")
+            .reply(Reply::redirect(&target));
+        let host = target.split('/').nth(2).unwrap();
+        fake.route_prefix(host, "GET", "/")
+            .reply(FIXTURES.html("xiaohongshu/discovery_note.html"));
+        let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
+
+        let error = engine
+            .parse("http://xhslink.com/a/AbCd1234")
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("another site"), "{error}");
+        fake.assert_no_unmatched();
+    }
 }

@@ -22,8 +22,9 @@ base64.workspace = true
 qrcode.workspace = true
 image = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "fs", "rt", "macros"] }
-wreq = { workspace = true, features = ["json", "cookies"] }
+wreq = { workspace = true, features = ["cookies"] }
 url.workspace = true
+futures.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

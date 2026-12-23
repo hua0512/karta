@@ -4,22 +4,25 @@ use wreq::header::HeaderMap;
 
 use karta_core::Platform;
 use karta_core::constants::DEFAULT_USER_AGENT;
-use karta_core::data::{Author, Content, ImageContent, ParseResult};
-
 #[cfg(feature = "ytdlp")]
-use karta_core::data::VideoContent;
+use karta_core::data::{AudioContent, DeferredDownload, VideoContent};
+use karta_core::data::{Author, Content, ImageContent, ParseResult};
+use karta_core::deadline;
 use karta_core::download::SharedDownloader;
+#[cfg(feature = "ytdlp")]
+use karta_core::download::{YtdlpDownloader, YtdlpVideoInfo};
 use karta_core::error::{ParserError, Result};
 use karta_core::http;
 use karta_core::parser::{MatchResult, Parser, RegisteredPattern};
 use karta_core::patterns;
 
+/// Longest video description shown, in characters. Descriptions often end in
+/// pages of links.
 #[cfg(feature = "ytdlp")]
-use karta_core::download::YtdlpDownloader;
+const MAX_DESCRIPTION_CHARS: usize = 500;
 
 /// YouTube oEmbed response
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct OEmbedResponse {
     title: Option<String>,
     author_name: Option<String>,
@@ -27,34 +30,35 @@ struct OEmbedResponse {
     thumbnail_url: Option<String>,
 }
 
+/// What a link asks for: `ym <url>` wants the sound only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Media {
+    Video,
+    Audio,
+}
+
 /// YouTube parser
 pub struct YouTubeParser {
     downloader: SharedDownloader,
     cookie: Option<String>,
     patterns: Vec<RegisteredPattern>,
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "ytdlp"), allow(dead_code))]
     download_media: bool,
-    #[allow(dead_code)]
-    duration_maximum: u64,
     #[cfg(feature = "ytdlp")]
     ytdlp: Option<YtdlpDownloader>,
 }
 
 impl YouTubeParser {
-    pub fn new(
-        downloader: SharedDownloader,
-        cookie: Option<String>,
-        download_media: bool,
-        duration_maximum: u64,
-    ) -> Self {
+    pub fn new(downloader: SharedDownloader, cookie: Option<String>, download_media: bool) -> Self {
         // The registry picks the first matching pattern in list order. The
         // video patterns also match the URL inside "ym <url>", so the audio
         // pattern must come first.
         let patterns = patterns![
-            "youtube_audio" => r"\bym\s+(?:https?://)?(?:www\.)?(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([a-zA-Z0-9_-]{11})",
+            "youtube_audio" => r"\bym\s+(?:https?://)?(?:(?:www|m|music)\.)?(?:youtube\.com/(?:watch\?(?:[^\s#]*?&)?v=|shorts/|live/)|youtu\.be/)([a-zA-Z0-9_-]{11})",
             "youtu_be"      => r"youtu\.be/([a-zA-Z0-9_-]{11})",
-            "youtube_watch" => r"youtube\.com/watch\?v=([a-zA-Z0-9_-]{11})",
+            "youtube_watch" => r"youtube\.com/watch\?(?:[^\s#]*?&)?v=([a-zA-Z0-9_-]{11})",
             "youtube_shorts" => r"youtube\.com/shorts/([a-zA-Z0-9_-]{11})",
+            "youtube_live"  => r"youtube\.com/live/([a-zA-Z0-9_-]{11})",
         ];
 
         Self {
@@ -62,7 +66,6 @@ impl YouTubeParser {
             cookie,
             patterns,
             download_media,
-            duration_maximum,
             #[cfg(feature = "ytdlp")]
             ytdlp: None,
         }
@@ -83,220 +86,173 @@ impl YouTubeParser {
         )
     }
 
-    async fn parse_video(&self, video_id: &str) -> Result<ParseResult> {
-        let _video_url = format!("https://www.youtube.com/watch?v={}", video_id);
-
-        // Try yt-dlp first if available
+    async fn parse_media(&self, video_id: &str, media: Media) -> Result<ParseResult> {
         #[cfg(feature = "ytdlp")]
         if let Some(ytdlp) = &self.ytdlp
             && ytdlp.is_available().await
         {
-            return self.parse_with_ytdlp(ytdlp, &_video_url, video_id).await;
-        }
-
-        // Fallback to oEmbed API
-        self.parse_with_oembed(video_id).await
-    }
-
-    /// Parse and return audio content.
-    ///
-    /// Delegates to yt-dlp when the feature is enabled; returns an error otherwise.
-    async fn parse_audio(&self, video_id: &str) -> Result<ParseResult> {
-        let video_url = format!("https://www.youtube.com/watch?v={}", video_id);
-
-        #[cfg(feature = "ytdlp")]
-        {
-            return self.parse_audio_with_ytdlp(&video_url).await;
-        }
-
-        #[cfg(not(feature = "ytdlp"))]
-        {
-            let _ = video_url;
-            Err(ParserError::Parse(
-                "audio parsing requires ytdlp feature".to_string(),
-            ))
-        }
-    }
-
-    /// Parse and return audio content for the `ym` audio flow.
-    #[cfg(feature = "ytdlp")]
-    async fn parse_audio_with_ytdlp(&self, video_url: &str) -> Result<ParseResult> {
-        let Some(ytdlp) = &self.ytdlp else {
-            return Err(ParserError::Parse("yt-dlp not configured".to_string()));
-        };
-        if !ytdlp.is_available().await {
-            return Err(ParserError::Parse("yt-dlp not available".to_string()));
-        }
-
-        let info = ytdlp
-            .extract_info(video_url)
-            .await
-            .map_err(|e| ParserError::Parse(format!("yt-dlp failed: {}", e)))?;
-
-        let mut author = Author::new(info.author_name());
-        if let Some(channel) = &info.channel {
-            author = author.with_url(format!("https://www.youtube.com/@{}", channel));
-        }
-
-        let mut result = ParseResult::new(Platform::YouTube)
-            .with_title(&info.title)
-            .with_author(author)
-            .with_url(video_url);
-
-        if let Some(ts) = info.timestamp {
-            result = result.with_timestamp(ts);
-        }
-
-        if let Some(thumb) = &info.thumbnail {
-            result.add_content(Content::Image(ImageContent::new().with_url(thumb)));
-        }
-
-        // Only download audio when allowed and within duration limit.
-        if self.download_media {
-            if let Some(duration) = info.duration_secs()
-                && self.duration_maximum > 0
-                && duration > self.duration_maximum
-            {
-                return Ok(result);
-            }
-
-            match ytdlp.download_audio(video_url).await {
-                Ok(path) => {
-                    let mut audio = karta_core::data::AudioContent::new().with_path(path);
-                    if let Some(d) = info.duration_secs() {
-                        audio = audio.with_duration(d);
-                    }
-                    result.add_content(Content::Audio(audio));
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to download YouTube audio: {}", e);
-                }
+            // oEmbed has no media, so only a video card can fall back to it.
+            let stages_left = if media == Media::Video { 2 } else { 1 };
+            let video_url = watch_url(video_id);
+            let info = deadline::stage(stages_left, async {
+                Ok(ytdlp.extract_info(&video_url).await?)
+            })
+            .await;
+            match info {
+                Ok(info) => return Ok(self.result_from_info(ytdlp, info, video_id, media)),
+                Err(e) if media == Media::Audio => return Err(e),
+                Err(e) => tracing::warn!(video_id, "yt-dlp failed, falling back to oEmbed: {e}"),
             }
         }
 
-        Ok(result)
+        if media == Media::Audio {
+            return Err(ParserError::Parse(
+                "YouTube audio needs yt-dlp, which is not available".to_string(),
+            ));
+        }
+        deadline::stage(1, self.parse_with_oembed(video_id)).await
     }
 
-    /// Parse using yt-dlp for full video info and download
+    /// Build the reply from yt-dlp metadata. The media itself downloads after
+    /// the card is sent.
     #[cfg(feature = "ytdlp")]
-    async fn parse_with_ytdlp(
+    fn result_from_info(
         &self,
         ytdlp: &YtdlpDownloader,
-        video_url: &str,
-        _video_id: &str,
-    ) -> Result<ParseResult> {
-        let info = ytdlp
-            .extract_info(video_url)
-            .await
-            .map_err(|e| ParserError::Parse(format!("yt-dlp failed: {}", e)))?;
+        info: YtdlpVideoInfo,
+        video_id: &str,
+        media: Media,
+    ) -> ParseResult {
+        let video_url = watch_url(video_id);
+        let duration = info.duration_secs();
+        let live = info.is_live();
 
         let mut author = Author::new(info.author_name());
-        if let Some(channel) = &info.channel {
-            author = author.with_url(format!("https://www.youtube.com/@{}", channel));
+        if let Some(url) = info.author_url() {
+            author = author.with_url(url);
         }
 
         let mut result = ParseResult::new(Platform::YouTube)
             .with_title(&info.title)
             .with_author(author)
-            .with_url(video_url);
-
-        if let Some(desc) = &info.description
-            && !desc.is_empty()
-            && desc.len() < 500
-        {
-            result = result.with_text(desc);
-        }
-
+            .with_url(&video_url);
         if let Some(ts) = info.timestamp {
             result = result.with_timestamp(ts);
         }
-
-        // Add duration info
-        if let Some(duration) = info.duration_secs() {
-            let minutes = duration / 60;
-            let seconds = duration % 60;
-            result.add_extra("时长", format!("{}:{:02}", minutes, seconds));
+        if media == Media::Video
+            && let Some(text) = info.description.as_deref().and_then(clip_description)
+        {
+            result = result.with_text(text);
+        }
+        if let Some(duration) = duration {
+            result.add_extra("时长", format!("{}:{:02}", duration / 60, duration % 60));
+        }
+        if live {
+            result.add_extra("status", "直播中，暂不支持下载");
         }
 
-        // Download video only if allowed and within duration limit.
-        if self.download_media {
-            if let Some(duration) = info.duration_secs()
-                && self.duration_maximum > 0
-                && duration > self.duration_maximum
-            {
-                if let Some(thumb) = &info.thumbnail {
-                    result.add_content(Content::Image(ImageContent::new().with_url(thumb)));
-                }
-                return Ok(result);
-            }
-
-            match ytdlp.download_video(video_url).await {
-                Ok(path) => {
-                    let mut video = VideoContent::new().with_path(path);
-                    if let Some(thumb) = &info.thumbnail {
-                        video = video.with_cover(thumb);
-                    }
-                    result.add_content(Content::Video(video));
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to download YouTube video: {}", e);
-                    if let Some(thumb) = &info.thumbnail {
-                        result.add_content(Content::Image(ImageContent::new().with_url(thumb)));
-                    }
-                }
-            }
-        } else if let Some(thumb) = &info.thumbnail {
-            result.add_content(Content::Image(ImageContent::new().with_url(thumb)));
+        let thumbnails = thumbnail_candidates(video_id, info.thumbnail);
+        // A running stream has no end: yt-dlp would record until it is killed.
+        if !self.download_media || live {
+            result.add_content(thumbnail_image(thumbnails));
+            return result;
         }
 
-        Ok(result)
+        let ytdlp = ytdlp.clone();
+        match media {
+            Media::Video => {
+                let mut video = VideoContent::new()
+                    .with_cover_candidates(thumbnails)
+                    .with_deferred(DeferredDownload::new(move || {
+                        let (ytdlp, video_url) = (ytdlp.clone(), video_url.clone());
+                        async move { ytdlp.download_video(&video_url).await }
+                    }));
+                video.duration = duration;
+                result.add_content(Content::Video(video));
+            }
+            Media::Audio => {
+                let mut audio =
+                    AudioContent::new().with_deferred(DeferredDownload::new(move || {
+                        let (ytdlp, video_url) = (ytdlp.clone(), video_url.clone());
+                        async move { ytdlp.download_audio(&video_url).await }
+                    }));
+                audio.duration = duration;
+                result.add_content(thumbnail_image(thumbnails));
+                result.add_content(Content::Audio(audio));
+            }
+        }
+        result
     }
 
     /// Parse using oEmbed API (basic info only)
     async fn parse_with_oembed(&self, video_id: &str) -> Result<ParseResult> {
-        let client = self.downloader.client();
-
-        // Use oEmbed API to get basic info
-        let oembed_url = format!(
-            "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={}&format=json",
-            video_id
-        );
-
-        let response = client
-            .get(&oembed_url)
+        let video_url = watch_url(video_id);
+        let response = self
+            .downloader
+            .client()
+            .get(format!(
+                "https://www.youtube.com/oembed?url={video_url}&format=json"
+            ))
             .headers(self.get_headers())
             .send()
             .await?;
+        let oembed: OEmbedResponse = http::checked_json(response).await?;
+        // Streams that are gone still answer 200, with nothing but a player.
+        let title = oembed
+            .title
+            .filter(|title| !title.is_empty())
+            .ok_or_else(|| {
+                ParserError::ContentNotFound("YouTube video is unavailable".to_string())
+            })?;
 
-        http::check_status(&response)?;
-
-        let oembed: OEmbedResponse = response.json().await?;
-
-        let title = oembed.title.unwrap_or_default();
-        let author_name = oembed.author_name.unwrap_or_else(|| "YouTube".to_string());
-        let thumbnail = oembed.thumbnail_url;
-
-        let mut author = Author::new(&author_name);
+        let mut author = Author::new(oembed.author_name.as_deref().unwrap_or("YouTube"));
         if let Some(author_url) = oembed.author_url {
             author = author.with_url(author_url);
-        }
-
-        let video_url = format!("https://www.youtube.com/watch?v={}", video_id);
-
-        // For YouTube without yt-dlp, we just provide the thumbnail and URL
-        let mut contents = Vec::new();
-
-        if let Some(thumb) = thumbnail {
-            // Use high-quality thumbnail
-            let hq_thumb = thumb.replace("hqdefault", "maxresdefault");
-            contents.push(Content::Image(ImageContent::new().with_url(hq_thumb)));
         }
 
         Ok(ParseResult::new(Platform::YouTube)
             .with_title(title)
             .with_author(author)
             .with_url(video_url)
-            .with_contents(contents))
+            .with_content(thumbnail_image(thumbnail_candidates(
+                video_id,
+                oembed.thumbnail_url,
+            ))))
+    }
+}
+
+fn watch_url(video_id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={video_id}")
+}
+
+/// Thumbnail URLs, best first. Many videos have no `maxresdefault`, but hardly
+/// any lacks `hqdefault`.
+fn thumbnail_candidates(video_id: &str, reported: Option<String>) -> Vec<String> {
+    let hqdefault = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
+    let mut urls = Vec::with_capacity(3);
+    if let Some(reported) = reported {
+        if reported.contains("/hqdefault.") {
+            urls.push(reported.replace("/hqdefault.", "/maxresdefault."));
+        }
+        urls.push(reported);
+    }
+    if !urls.contains(&hqdefault) {
+        urls.push(hqdefault);
+    }
+    urls
+}
+
+fn thumbnail_image(candidates: Vec<String>) -> Content {
+    Content::Image(ImageContent::new().with_url_candidates(candidates))
+}
+
+/// The start of a description, or `None` when it is blank.
+#[cfg(feature = "ytdlp")]
+fn clip_description(description: &str) -> Option<String> {
+    let text = description.trim();
+    match text.char_indices().nth(MAX_DESCRIPTION_CHARS) {
+        Some((end, _)) => Some(format!("{}…", text[..end].trim_end())),
+        None => (!text.is_empty()).then(|| text.to_string()),
     }
 }
 
@@ -316,12 +272,11 @@ impl Parser for YouTubeParser {
             matched = match_result.full_match,
             "YouTube: parsing"
         );
-        let video_id = match_result.group(1).unwrap_or("");
-
-        match match_result.pattern {
-            // "ym <YouTube url>" extracts audio instead of video.
-            "youtube_audio" => self.parse_audio(video_id).await,
-            _ => self.parse_video(video_id).await,
-        }
+        let video_id = match_result.require_group(1)?;
+        let media = match match_result.pattern {
+            "youtube_audio" => Media::Audio,
+            _ => Media::Video,
+        };
+        self.parse_media(video_id, media).await
     }
 }

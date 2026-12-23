@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use karta_core::message::RenderOutput;
+use futures::FutureExt;
+use karta_core::render::Rendered;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, watch};
 
@@ -10,17 +12,17 @@ use tokio::sync::{Semaphore, watch};
 pub(crate) enum FlightOutcome {
     /// A pattern pre-matched but the full parse found nothing to send.
     NoResult,
-    Rendered(Arc<Vec<RenderOutput>>),
+    Rendered(Arc<Rendered>),
     /// Parse or render failed; the display string is shared by all waiters.
     Failed(Arc<str>),
 }
 
-/// Global parse-pipeline guards: bounded concurrency plus per-URL single-flight.
+/// Bounded concurrency plus per-link single-flight.
 pub(crate) struct ParseGate {
     /// `None` when `max_concurrent_parses == 0` (unlimited).
     semaphore: Option<Semaphore>,
-    /// In-flight work keyed by `cache_key(text)`; later identical messages
-    /// await the same result instead of re-running the parse+render.
+    /// In-flight work by key; later messages with the same link await the
+    /// same result instead of repeating the work.
     in_flight: Mutex<HashMap<String, watch::Receiver<Option<FlightOutcome>>>>,
 }
 
@@ -77,7 +79,12 @@ impl ParseGate {
                     Some(sem) => sem.acquire().await.ok(),
                     None => None,
                 };
-                let outcome = work.await;
+                // A panic is a bug in one parser; report it like any other
+                // failure so the sender still gets an answer.
+                let outcome = AssertUnwindSafe(work)
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| FlightOutcome::Failed(Arc::from("internal error")));
                 let _ = tx.send(Some(outcome.clone()));
                 outcome
             }
@@ -138,6 +145,19 @@ mod tests {
         let outcome = gate
             .run("key".to_string(), async { FlightOutcome::NoResult })
             .await;
+        assert!(matches!(outcome, FlightOutcome::NoResult));
+    }
+
+    #[tokio::test]
+    async fn panicking_work_is_an_ordinary_failure() {
+        let gate = ParseGate::new(1);
+        let work = async { panic!("parser bug") };
+        let outcome = gate.run("key".to_string(), work).await;
+        assert!(matches!(outcome, FlightOutcome::Failed(_)));
+
+        // Neither the permit nor the key is lost.
+        let work = async { FlightOutcome::NoResult };
+        let outcome = gate.run("key".to_string(), work).await;
         assert!(matches!(outcome, FlightOutcome::NoResult));
     }
 

@@ -84,7 +84,7 @@ impl NgaParser {
     async fn parse_thread(&self, tid: &str) -> Result<ParseResult> {
         let url = format!("https://nga.178.com/read.php?tid={}", tid);
         let page = self.fetch_thread_html(&url).await?;
-        Ok(result::build_thread_result(&page, url))
+        result::build_thread_result(&page, url)
     }
 }
 
@@ -113,7 +113,7 @@ async fn read_html(response: wreq::Response) -> Result<String> {
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = response.bytes().await?;
+    let body = http::read_body(response).await?;
     Ok(decode_html(&body, content_type.as_deref()))
 }
 

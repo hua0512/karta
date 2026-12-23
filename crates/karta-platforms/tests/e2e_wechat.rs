@@ -115,3 +115,24 @@ async fn deleted_article_reports_the_page_message() {
     );
     fake.assert_no_unmatched();
 }
+
+#[tokio::test]
+async fn verification_page_asks_to_open_the_article_in_a_browser() {
+    let fake = FakeUpstream::start().await;
+    fake.route("mp.weixin.qq.com", "GET", "/s/dQnHCXfeqJ0WHkeriL4kOw")
+        .reply(Reply::ok().body(
+            "<html><body><h2>环境异常</h2>\
+             <p>当前环境异常，完成验证后即可继续访问。</p></body></html>",
+        ));
+    let (_app, engine) = TempApp::with_platforms(&fake, json!({ "download_media": false }));
+
+    let err = engine
+        .parse("https://mp.weixin.qq.com/s/dQnHCXfeqJ0WHkeriL4kOw")
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, ParserError::Parse(message) if message.contains("访问验证")),
+        "{err:?}"
+    );
+}

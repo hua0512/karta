@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use karta_core::error::{ParserError, Result};
+use karta_core::http;
 use tokio::time::{Instant, timeout_at};
 
 use super::DouyinParser;
@@ -44,6 +45,7 @@ impl DouyinParser {
         let decorated = decorated_candidate(token, matched_text);
         let candidates = std::iter::once(token).chain(decorated);
         let mut answer_error = None;
+        let mut target_named = false;
         let mut transport_error = None;
 
         'candidates: for candidate in candidates {
@@ -64,17 +66,19 @@ impl DouyinParser {
                             .timeout(Duration::from_millis(4500))
                             .send()
                             .await?;
-                        karta_core::http::check_status(&response)?;
-                        response
-                            .json::<CarrierParseResponse>()
-                            .await
-                            .map_err(ParserError::from)
+                        http::checked_json::<CarrierParseResponse>(response).await
                     };
                     match timeout_at(deadline, request).await {
                         Ok(Ok(data)) => {
                             match target_from_carrier(token, &data) {
                                 Ok(target) => return Ok(target),
-                                Err(error) => answer_error = Some(error),
+                                // A target that isn't supported explains more
+                                // than the other carrier types' rejections.
+                                Err(error) if !target_named => {
+                                    target_named = data.names_target();
+                                    answer_error = Some(error);
+                                }
+                                Err(_) => {}
                             }
                             // Alternate hosts only recover transport failures;
                             // another carrier type can answer a rejected code.

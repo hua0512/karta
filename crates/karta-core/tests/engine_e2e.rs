@@ -150,12 +150,8 @@ async fn legacy_config_file_loads_and_builds_the_engine() {
     .unwrap();
     std::fs::write(app.data_path().join("config.json"), &fixture).unwrap();
 
-    let config = Config::load(app.data_path());
+    let config = Config::load(app.data_path()).expect("the legacy file must parse");
 
-    assert!(
-        !app.data_path().join("config.json.bad").exists(),
-        "the legacy file must parse"
-    );
     assert_eq!(
         std::fs::read(app.data_path().join("config.json")).unwrap(),
         fixture,
@@ -261,6 +257,131 @@ async fn resolve_redirect_collects_hop_cookies() {
     assert_eq!(resolved.set_cookies, ["ttwid=abc123; Path=/"]);
     assert_eq!(fake.requests().len(), 2);
     fake.assert_no_unmatched();
+}
+
+/// Short links lead wherever their creator chose; the login cookie must stay
+/// with the site it belongs to, and the bot's own network off limits.
+#[tokio::test]
+async fn resolve_redirect_keeps_credentials_and_requests_where_they_belong() {
+    let fake = FakeUpstream::start().await;
+    let client = fake.intercept(wreq::Client::builder()).build().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", "SESSDATA=secret".parse().unwrap());
+    headers.insert("authorization", "Bearer secret".parse().unwrap());
+    headers.insert("user-agent", "agent/1.0".parse().unwrap());
+
+    let first = fake
+        .route("short.example", "GET", "/a")
+        .reply(Reply::redirect("/b"));
+    let same_origin = fake
+        .route("short.example", "GET", "/b")
+        .reply(Reply::redirect("https://elsewhere.example/c"));
+    let elsewhere = fake
+        .route("elsewhere.example", "GET", "/c")
+        .reply(Reply::redirect("https://short.example/d"));
+    let back = fake.route("short.example", "GET", "/d").reply(Reply::ok());
+
+    karta_core::http::resolve_redirect(&client, "https://short.example/a", headers.clone())
+        .await
+        .unwrap();
+
+    for (route, has_credentials) in [
+        (&first, true),
+        (&same_origin, true),
+        (&elsewhere, false),
+        // The other site chose this URL, so they stay off.
+        (&back, false),
+    ] {
+        let request = route.last_request();
+        assert_eq!(request.header("cookie").is_some(), has_credentials);
+        assert_eq!(request.header("authorization").is_some(), has_credentials);
+        assert_eq!(request.header("user-agent"), Some("agent/1.0"));
+    }
+
+    fake.route("short.example", "GET", "/inside")
+        .reply(Reply::redirect("http://169.254.169.254/latest/meta-data"));
+    let url = "https://short.example/inside";
+    let error = karta_core::http::resolve_redirect(&client, url, headers.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("not a public address"),
+        "{error}"
+    );
+    let error = karta_core::http::get_with_redirect(&client, url, headers)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ParserError::Http(_)), "{error:?}");
+    fake.assert_no_unmatched();
+}
+
+#[tokio::test]
+async fn downloads_never_reach_private_addresses() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = TempApp::new(json!({}));
+    let downloader = offline_downloader(&app);
+
+    for url in [
+        format!("http://127.0.0.1:{port}/a.jpg"),
+        // Resolved by the production resolver.
+        format!("http://localhost:{port}/a.jpg"),
+    ] {
+        let error = downloader.download_image(&url, None).await.unwrap_err();
+        assert!(error.is_retriable(), "a backup URL may still work: {error}");
+    }
+    let connected = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+    assert!(connected.is_err(), "a download connected to loopback");
+}
+
+#[tokio::test]
+async fn audio_is_named_after_its_content_when_the_url_does_not_tell() {
+    const CDN: &str = "sf16-music.tiktokcdn-eu.com";
+    const MP4: &[u8] = b"\0\0\0\x1cftypM4A music";
+    let fake = FakeUpstream::start().await;
+    let app = TempApp::new(json!({}));
+    let downloader = fake.downloader(app.config(), app.data_path());
+
+    for (path, body, extension) in [
+        ("/obj/mp4", MP4, "m4a"),
+        ("/obj/mp3", b"ID3\x04 music", "mp3"),
+        ("/obj/tiny", b"ID3", "mp3"),
+        // A type in the URL is taken at its word.
+        ("/obj/song.mp3", MP4, "mp3"),
+    ] {
+        let route = fake
+            .route(CDN, "GET", path)
+            .reply(Reply::ok().body(body.to_vec()));
+        let url = format!("https://{CDN}{path}");
+
+        // Two requests at once and a later one share a single download.
+        let (one, two) = tokio::join!(
+            downloader.download_audio(&url, None),
+            downloader.download_audio(&url, None),
+        );
+        let file = one.unwrap();
+        assert_eq!(two.unwrap(), file, "{path}");
+        assert_eq!(downloader.download_audio(&url, None).await.unwrap(), file);
+
+        assert_eq!(file.extension().unwrap(), extension, "{path}");
+        assert_eq!(std::fs::read(&file).unwrap(), body, "{path}");
+        assert_eq!(route.hits(), 1, "{path}");
+    }
+    assert_eq!(app.cache_entries().len(), 4, "{:?}", app.cache_entries());
+}
+
+#[tokio::test]
+async fn http_errors_do_not_reveal_the_request_url() {
+    let app = TempApp::new(json!({}));
+    let downloader = offline_downloader(&app);
+    let sent = downloader
+        .client()
+        .get("http://localhost:1/api?token=secret")
+        .send()
+        .await;
+    let error = ParserError::from(sent.unwrap_err());
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("secret"), "{shown}");
 }
 
 #[tokio::test]

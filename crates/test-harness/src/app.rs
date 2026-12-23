@@ -46,11 +46,7 @@ impl TempApp {
         )
         .expect("write config.json");
 
-        let config = Config::load(dir.path());
-        assert!(
-            !dir.path().join("config.json.bad").exists(),
-            "config.json with these overrides does not parse"
-        );
+        let config = Config::load(dir.path()).expect("config.json with these overrides loads");
         Self { dir, config }
     }
 

@@ -1,9 +1,15 @@
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Cookie that holds the refresh token. The web client keeps it in local
+/// storage and never sends it as a cookie.
+const REFRESH_TOKEN_COOKIE: &str = "ac_time_value";
 
 /// Bilibili credential for authenticated requests
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BiliCredential {
     /// SESSDATA cookie
     pub sessdata: String,
@@ -19,6 +25,48 @@ pub struct BiliCredential {
     pub refresh_token: Option<String>,
     /// Expiration timestamp
     pub expires_at: Option<i64>,
+}
+
+/// Leaves out the values: they are secrets, and debug output ends up in logs.
+impl fmt::Debug for BiliCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BiliCredential")
+            .field("dedeuserid", &self.dedeuserid)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Contents of `bilibili_cookies.json`.
+#[derive(Serialize, Deserialize)]
+pub(super) struct SavedCredential {
+    #[serde(flatten)]
+    pub(super) credential: BiliCredential,
+    /// [`fingerprint`] of the config cookie in place when this was saved.
+    #[serde(default)]
+    pub(super) config_fingerprint: Option<String>,
+}
+
+/// Identifies a cookie string without revealing it.
+pub(super) fn fingerprint(cookie: &str) -> String {
+    Sha256::digest(cookie.trim())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A cookie string from the config as it is sent with requests: all of it but
+/// the refresh token, which only the refresh itself needs.
+pub(in crate::bilibili) fn request_cookie(cookie: &str) -> String {
+    cookie
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| {
+            let name = pair.split('=').next().unwrap_or_default().trim_end();
+            !pair.is_empty() && name != REFRESH_TOKEN_COOKIE
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 impl BiliCredential {
@@ -40,7 +88,7 @@ impl BiliCredential {
                     "bili_jct" => bili_jct = Some(value.to_string()),
                     "buvid3" => buvid3 = Some(value.to_string()),
                     "DedeUserID" => dedeuserid = Some(value.to_string()),
-                    "ac_time_value" => ac_time_value = Some(value.to_string()),
+                    REFRESH_TOKEN_COOKIE => ac_time_value = Some(value.to_string()),
                     _ => {}
                 }
             }
@@ -102,7 +150,8 @@ impl BiliCredential {
         })
     }
 
-    /// Convert to cookie string
+    /// The cookies to send with requests. The refresh token is not one of
+    /// them; see [`request_cookie`].
     pub fn to_cookie_string(&self) -> String {
         let mut parts = vec![
             format!("SESSDATA={}", self.sessdata),
@@ -114,9 +163,6 @@ impl BiliCredential {
         }
         if let Some(dedeuserid) = &self.dedeuserid {
             parts.push(format!("DedeUserID={}", dedeuserid));
-        }
-        if let Some(ac_time_value) = &self.ac_time_value {
-            parts.push(format!("ac_time_value={}", ac_time_value));
         }
 
         parts.join("; ")

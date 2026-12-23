@@ -6,6 +6,7 @@
 pub mod acfun;
 pub mod bilibili;
 pub mod douyin;
+mod gallery;
 pub mod hongguo;
 pub mod instagram;
 pub mod kuaishou;
@@ -101,14 +102,13 @@ fn create_all_parsers_inner(
             downloader.clone(),
             config.ytb_cookie.clone(),
             config.download_media,
-            config.duration_maximum,
         );
         #[cfg(feature = "ytdlp")]
         let yt = yt.with_ytdlp(ytdlp.clone());
         yt
     });
     register(&mut parsers, config, Platform::TikTok, || {
-        let tk = tiktok::TikTokParser::new(downloader.clone(), config.download_media);
+        let tk = tiktok::TikTokParser::new(downloader.clone());
         #[cfg(feature = "ytdlp")]
         let tk = tk.with_ytdlp(ytdlp.clone());
         tk

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::io;
 use std::net::SocketAddr;
@@ -8,6 +8,8 @@ use parking_lot::Mutex;
 use wreq::Method;
 use wreq::dns::{Addrs, Name, Resolve, Resolving};
 use wreq::retry::Policy;
+
+use super::guard::{BlockedAddress, is_public_ip};
 
 /// Maximum retries per logical HTTP request on transient transport failures.
 const TRANSPORT_MAX_RETRIES: u32 = 2;
@@ -23,15 +25,52 @@ const MAX_TRACKED_HOSTS: usize = 512;
 /// retries after a stalled TLS handshake or dead endpoint move to a different
 /// A/AAAA record even when the stub resolver returns cached records in a fixed
 /// order.
+///
+/// Addresses outside the public internet are dropped from the answer (see
+/// [`super::guard`]), except for hosts the operator configured.
 #[derive(Debug, Default, Clone)]
 pub struct RotatingDnsResolver {
     offsets: Arc<Mutex<HashMap<String, usize>>>,
+    trusted_hosts: HashSet<String>,
+    allow_private: bool,
 }
 
 impl RotatingDnsResolver {
     /// Create a new rotating DNS resolver.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Accept private addresses for `host`, which comes from the operator's
+    /// configuration (a proxy, a self-hosted emoji CDN) rather than a post.
+    pub fn trusting(mut self, host: &str) -> Self {
+        self.trusted_hosts.insert(host.to_ascii_lowercase());
+        self
+    }
+
+    /// Accept private addresses for every host.
+    pub fn allow_private(mut self, allow: bool) -> Self {
+        self.allow_private = allow;
+        self
+    }
+
+    /// Drop the addresses `host` may not be reached at.
+    fn permitted(
+        &self,
+        host: &str,
+        mut addrs: Vec<SocketAddr>,
+    ) -> Result<Vec<SocketAddr>, BlockedAddress> {
+        if self.allow_private || self.trusted_hosts.contains(&host.to_ascii_lowercase()) {
+            return Ok(addrs);
+        }
+        let resolved = !addrs.is_empty();
+        addrs.retain(|addr| is_public_ip(addr.ip()));
+        if resolved && addrs.is_empty() {
+            return Err(BlockedAddress {
+                host: host.to_owned(),
+            });
+        }
+        Ok(addrs)
     }
 
     fn next_shift(&self, host: &str) -> usize {
@@ -54,6 +93,7 @@ impl Resolve for RotatingDnsResolver {
             let host = name.as_str().to_owned();
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let addrs = this.permitted(&host, addrs)?;
             let addrs = if addrs.len() > 1 {
                 let shift = this.next_shift(&host);
                 rotate_addrs(addrs, shift)
@@ -284,6 +324,35 @@ mod tests {
             resolver.next_shift(&format!("host-{i}.example"));
         }
         assert!(resolver.offsets.lock().len() <= MAX_TRACKED_HOSTS);
+    }
+
+    #[test]
+    fn private_answers_are_dropped_unless_the_host_is_trusted() {
+        let private = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 1), 0));
+        let public = SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 0));
+        let resolver = RotatingDnsResolver::new().trusting("Proxy.lan");
+
+        assert_eq!(
+            resolver.permitted("cdn.example", vec![private, public]),
+            Ok(vec![public])
+        );
+        assert_eq!(
+            resolver.permitted("rebind.example", vec![private]),
+            Err(BlockedAddress {
+                host: "rebind.example".to_string()
+            })
+        );
+        assert_eq!(
+            resolver.permitted("proxy.LAN", vec![private]),
+            Ok(vec![private])
+        );
+        assert_eq!(resolver.permitted("empty.example", vec![]), Ok(vec![]));
+        assert_eq!(
+            resolver
+                .allow_private(true)
+                .permitted("nas.example", vec![private]),
+            Ok(vec![private])
+        );
     }
 
     #[test]

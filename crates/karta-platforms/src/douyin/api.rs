@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use serde::Deserialize;
 
 // --- Official API response ---
@@ -15,7 +13,6 @@ pub(super) struct ApiResponse {
 #[derive(Debug, Deserialize)]
 pub(super) struct AwemeDetail {
     pub(super) aweme_id: Option<String>,
-    pub(super) aweme_type: Option<u32>,
     pub(super) desc: Option<String>,
     pub(super) item_title: Option<String>,
     pub(super) caption: Option<String>,
@@ -49,7 +46,6 @@ pub(super) struct ApiArticleInfo {
     pub(super) fe_data: Option<String>,
     /// Estimated reading time in minutes.
     pub(super) read_time: Option<u64>,
-    pub(super) has_more: Option<bool>,
 }
 
 impl ApiArticleInfo {
@@ -110,17 +106,11 @@ pub(super) struct ImageVideo {
 pub(super) struct ApiMusic {
     pub(super) title: Option<String>,
     pub(super) author: Option<String>,
-    pub(super) play_url: Option<MusicPlayUrl>,
+    pub(super) play_url: Option<PlayAddr>,
     pub(super) matched_pgc_sound: Option<PgcSound>,
     pub(super) duration: Option<u64>,
     pub(super) extra: Option<String>,
     pub(super) is_original_sound: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct MusicPlayUrl {
-    pub(super) uri: Option<String>,
-    pub(super) url_list: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +125,18 @@ pub(super) struct PgcSound {
 pub(super) struct CarrierParseResponse {
     pub(super) status_code: Option<i64>,
     pub(super) data: Option<CarrierParseData>,
+}
+
+impl CarrierParseResponse {
+    /// Whether the token resolved to something, supported or not.
+    pub(super) fn names_target(&self) -> bool {
+        self.status_code.unwrap_or_default() == 0
+            && self
+                .data
+                .as_ref()
+                .and_then(|data| data.schema.as_deref())
+                .is_some_and(|schema| !schema.is_empty())
+    }
 }
 
 /// On success `schema` is an app deep link such as
@@ -283,40 +285,20 @@ pub(super) struct VideoItem {
     pub(super) create_time: Option<i64>,
     pub(super) author: Option<VideoAuthor>,
     pub(super) video: Option<VideoInfo>,
-    pub(super) images: Option<Vec<ImageInfo>>,
+    pub(super) images: Option<Vec<UrlList>>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct VideoAuthor {
     pub(super) nickname: Option<String>,
-    pub(super) avatar_thumb: Option<AvatarInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct AvatarInfo {
-    pub(super) url_list: Option<Vec<String>>,
+    pub(super) avatar_thumb: Option<UrlList>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct VideoInfo {
-    pub(super) play_addr: Option<FallbackPlayAddr>,
-    pub(super) cover: Option<CoverInfo>,
+    pub(super) play_addr: Option<UrlList>,
+    pub(super) cover: Option<UrlList>,
     pub(super) duration: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct FallbackPlayAddr {
-    pub(super) url_list: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct CoverInfo {
-    pub(super) url_list: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct ImageInfo {
-    pub(super) url_list: Option<Vec<String>>,
 }
 
 // --- Fallback: slides API types ---
@@ -344,5 +326,5 @@ pub(super) struct SlideImage {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct SlideVideo {
-    pub(super) play_addr: Option<FallbackPlayAddr>,
+    pub(super) play_addr: Option<UrlList>,
 }
